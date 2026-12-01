@@ -1,0 +1,52 @@
+{
+  "name": "@lizardbyte/sunshine",
+  "version": "0.0.0",
+  "description": "Prebuilt web UI assets for the Sunshine game-stream host",
+  "license": "GPL-3.0-only",
+  "funding": "https://app.lizardbyte.dev",
+  "homepage": "https://sunshine.lizardbyte.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SunshineStream/Sunshine.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SunshineStream/Sunshine/issues"
+  },
+  "files": [
+    "build/assets/web/"
+  ],
+  "scripts": {
+    "build": "vite build --debug",
+    "build-clean": "vite build --debug --emptyOutDir",
+    "dev": "vite build --watch",
+    "serve": "serve ./tests/fixtures/http --no-port-switching",
+    "test": "vitest run --coverage"
+  },
+  "type": "module",
+  "dependencies": {
+    "@intlify/message-compiler": "11.4.24",
+    "@lucide/vue": "1.84.0",
+    "bootstrap": "5.3.9",
+    "date-fns": "4.4.0",
+    "marked": "18.0.12",
+    "vue": "3.5.46",
+    "vue-i18n": "11.4.24",
+    "vue-router": "5.5.3",
+    "vue3-simple-icons": "16.10.0"
+  },
+  "devDependencies": {
+    "@codecov/vite-plugin": "2.0.1",
+    "@vitejs/plugin-vue": "6.0.11",
+    "@vitest/coverage-v8": "5.1.2",
+    "@vue/test-utils": "2.6.0",
+    "jsdom": "31.0.1",
+    "serve": "14.2.8",
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
+  },
+  "overrides": {
+    "@codecov/vite-plugin": {
+      "vite": "$vite"
+    }
+  }
+}

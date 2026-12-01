@@ -1,0 +1,210 @@
+{
+  "name": "xvfb",
+  "buildsystem": "meson",
+  "config-opts": [
+    "-Dxorg=true",
+    "-Dxvfb=true",
+    "-Dhal=false"
+  ],
+  "build-commands": [
+    "install -Dm755 ../xvfb-run /app/bin/xvfb-run"
+  ],
+  "sources": [
+    {
+      "type": "git",
+      "x-renovate": {
+        "datasource": "github-tags",
+        "depName": "xorg/xserver",
+        "packageName": "LizardByte-infrastructure/xserver",
+        "versioning": "regex:^xorg-server-(?<major>[0-9]+)[.](?<minor>[0-9]+)[.](?<patch>[0-9]+)$"
+      },
+      "url": "https://github.com/LizardByte-infrastructure/xserver.git",
+      "tag": "xorg-server-21.1.26",
+      "commit": "7dbd8d0dd1929c2011009fd1770c8aa470df97fb",
+      "x-checker-data": {
+        "type": "anitya",
+        "project-id": 5250,
+        "stable-only": true,
+        "tag-template": "xorg-server-$version"
+      }
+    },
+    {
+      "type": "file",
+      "path": "xvfb-run"
+    }
+  ],
+  "modules": [
+    {
+      "name": "libxcvt",
+      "buildsystem": "meson",
+      "sources": [
+        {
+          "type": "git",
+          "x-renovate": {
+            "datasource": "github-tags",
+            "depName": "xorg/lib/libxcvt",
+            "packageName": "LizardByte-infrastructure/libxcvt",
+            "versioning": "regex:^libxcvt-(?<major>[0-9]+)[.](?<minor>[0-9]+)[.](?<patch>[0-9]+)$"
+          },
+          "url": "https://github.com/LizardByte-infrastructure/libxcvt.git",
+          "tag": "libxcvt-0.1.3",
+          "commit": "dd8631c61465cc0de5e476c7a98e56528d62b163",
+          "x-checker-data": {
+            "type": "anitya",
+            "project-id": 235147,
+            "stable-only": true,
+            "tag-template": "libxcvt-$version"
+          }
+        }
+      ]
+    },
+    {
+      "name": "libXmu",
+      "sources": [
+        {
+          "type": "git",
+          "x-renovate": {
+            "datasource": "github-tags",
+            "depName": "xorg/lib/libxmu",
+            "packageName": "LizardByte-infrastructure/libxmu",
+            "versioning": "regex:^libXmu-(?<major>[0-9]+)[.](?<minor>[0-9]+)[.](?<patch>[0-9]+)$"
+          },
+          "url": "https://github.com/LizardByte-infrastructure/libxmu.git",
+          "tag": "libXmu-1.3.1",
+          "commit": "cdf280f6611932f79ab872832974e8043b1cad6d",
+          "x-checker-data": {
+            "type": "anitya",
+            "project-id": 1785,
+            "stable-only": true,
+            "tag-template": "libXmu-$version"
+          }
+        }
+      ]
+    },
+    {
+      "name": "font-util",
+      "sources": [
+        {
+          "type": "git",
+          "x-renovate": {
+            "datasource": "github-tags",
+            "depName": "xorg/font/util",
+            "packageName": "LizardByte-infrastructure/font-util",
+            "versioning": "regex:^font-util-(?<major>[0-9]+)[.](?<minor>[0-9]+)[.](?<patch>[0-9]+)$"
+          },
+          "url": "https://github.com/LizardByte-infrastructure/font-util.git",
+          "tag": "font-util-1.4.2",
+          "commit": "5c92c11482e017fa7210a71b6f44e40042816209",
+          "x-checker-data": {
+            "type": "anitya",
+            "project-id": 15055,
+            "stable-only": true,
+            "tag-template": "font-util-$version"
+          }
+        }
+      ]
+    },
+    {
+      "name": "libfontenc",
+      "sources": [
+        {
+          "type": "git",
+          "x-renovate": {
+            "datasource": "github-tags",
+            "depName": "xorg/lib/libfontenc",
+            "packageName": "LizardByte-infrastructure/libfontenc",
+            "versioning": "regex:^libfontenc-(?<major>[0-9]+)[.](?<minor>[0-9]+)[.](?<patch>[0-9]+)$"
+          },
+          "url": "https://github.com/LizardByte-infrastructure/libfontenc.git",
+          "tag": "libfontenc-1.1.10",
+          "commit": "eb42c925cab00d235b05e649eb4fb4a1858b67b9",
+          "x-checker-data": {
+            "type": "anitya",
+            "project-id": 1613,
+            "stable-only": true,
+            "tag-template": "libfontenc-$version"
+          }
+        }
+      ]
+    },
+    {
+      "name": "libtirpc",
+      "build-options": {
+        "cflags": "-std=gnu17"
+      },
+      "config-opts": [
+        "--disable-gssapi"
+      ],
+      "sources": [
+        {
+          "type": "git",
+          "x-renovate": {
+            "datasource": "github-tags",
+            "depName": "libtirpc",
+            "packageName": "linux-nfs/libtirpc",
+            "versioning": "regex:^libtirpc-(?<major>[0-9]+)-(?<minor>[0-9]+)-(?<patch>[0-9]+)$"
+          },
+          "url": "https://github.com/linux-nfs/libtirpc.git",
+          "tag": "libtirpc-1-3-8",
+          "commit": "b2a58e4ac15dd5f45952210ef466e9fd88dda553",
+          "x-checker-data": {
+            "type": "git",
+            "tag-pattern": "^libtirpc-([0-9]+-[0-9]+-[0-9]+)$"
+          }
+        },
+        {
+          "type": "shell",
+          "commands": [
+            "chmod u+x autogen.sh"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "xvfb-libXfont2",
+      "sources": [
+        {
+          "type": "git",
+          "x-renovate": {
+            "datasource": "github-tags",
+            "depName": "xorg/lib/libxfont",
+            "packageName": "LizardByte-infrastructure/libxfont",
+            "versioning": "regex:^libXfont2-(?<major>[0-9]+)[.](?<minor>[0-9]+)[.](?<patch>[0-9]+)$"
+          },
+          "url": "https://github.com/LizardByte-infrastructure/libxfont.git",
+          "tag": "libXfont2-2.0.10",
+          "commit": "112d4254f13f2372bdfd1da9ad1eff950cef22b9",
+          "x-checker-data": {
+            "type": "anitya",
+            "project-id": 17165,
+            "stable-only": true,
+            "tag-template": "libXfont2-$version"
+          }
+        }
+      ]
+    },
+    {
+      "name": "xvfb-xauth",
+      "sources": [
+        {
+          "type": "git",
+          "x-renovate": {
+            "datasource": "github-tags",
+            "depName": "xorg/app/xauth",
+            "packageName": "LizardByte-infrastructure/xauth",
+            "versioning": "regex:^xauth-(?<major>[0-9]+)[.](?<minor>[0-9]+)[.](?<patch>[0-9]+)$"
+          },
+          "url": "https://github.com/LizardByte-infrastructure/xauth.git",
+          "tag": "xauth-1.1.5",
+          "commit": "6fe9365f11181a043f151f2e67f36015c278791d",
+          "x-checker-data": {
+            "type": "anitya",
+            "project-id": 5253,
+            "stable-only": true,
+            "tag-template": "xauth-$version"
+          }
+        }
+      ]
+    }
+  ]
+}
