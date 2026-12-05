@@ -17,8 +17,11 @@
 
   // platform includes
   #include <io.h>
-  #include <windows.h>
+  // MinGW must see Winsock2 before Windows.h.
+  // clang-format off
   #include <winsock2.h>
+  #include <windows.h>
+  // clang-format on
 
   // local includes
   #include "config.h"
