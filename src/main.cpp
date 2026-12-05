@@ -41,10 +41,12 @@
 #include "httpcommon.h"
 #include "logging.h"
 #include "loopback_fixture.h"
+#include "loopback_ingest.h"
 #include "main.h"
 #include "nvhttp.h"
 #include "platform/permissions.h"
 #include "process.h"
+#include "remote_capture.h"
 #include "rtsp.h"
 #include "system_tray.h"
 #include "upnp.h"
@@ -177,16 +179,17 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 /**
- * @brief Run a standalone IPv4 loopback-only synthetic GameStream host.
+ * @brief Run a standalone IPv4 loopback-only GameStream host.
  * @param argc Process argument count (no normal configuration arguments allowed).
  * @param argv Process arguments, including state directory and optional base port.
+ * @param ingest Use pre-encoded media from inherited stdin instead of the fixture.
  * @return Nonzero for invalid arguments or failed startup.
  */
-static int run_loopback_gamestream(int argc, char *argv[]) {
+static int run_loopback_gamestream(int argc, char *argv[], bool ingest) {
   namespace fs = std::filesystem;
 
   if ((argc != 3 && argc != 4) || !*argv[2]) {
-    std::cerr << "Usage: sunshine --loopback-gamestream <state-dir> [base-port]\n";
+    std::cerr << "Usage: sunshine " << argv[1] << " <state-dir> [base-port]\n";
     return 2;
   }
   if (argc == 4) {
@@ -198,7 +201,7 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
     config::sunshine.port = *port;
   }
 
-  if (!loopback_fixture::available()) {
+  if (!ingest && !loopback_fixture::available()) {
     std::cerr << "Loopback GameStream requires the libx264 and Opus encoders.\n";
     return 1;
   }
@@ -211,7 +214,9 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
   });
   try {
     const auto directory = fs::absolute(fs::path {argv[2]});
-    fs::create_directories(directory);
+    if (!ingest) {
+      fs::create_directories(directory);
+    }
     const auto state_dir = fs::canonical(directory);
     // Keep two sidecars from changing the same TLS and pairing state even when
     // launched with different base ports. This file never contains secrets.
@@ -222,8 +227,13 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
       return 2;
     }
     constexpr std::array files {"loopback-key.pem", "loopback-cert.pem", "loopback-pairings.json", "loopback-gamestream.log"};
-    for (const auto *file : files) {
+    for (std::size_t i = 0; i < files.size(); ++i) {
+      const auto *file = files[i];
       const auto status = fs::symlink_status(state_dir / file);
+      if (ingest && i < 3 && !fs::is_regular_file(status)) {
+        std::cerr << "Loopback GameStream ingest requires an existing paired profile: " << file << '\n';
+        return 2;
+      }
       if (fs::exists(status) && !fs::is_regular_file(status)) {
         std::cerr << "Loopback GameStream refuses a non-regular state file: " << file << '\n';
         return 2;
@@ -244,10 +254,11 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
   }
 
   config::loopback_gamestream = true;
+  config::loopback_gamestream_ingest = ingest;
   config::sunshine.address_family = "ipv4";
   config::sunshine.bind_address = "127.0.0.1";
   config::sunshine.system_tray = false;
-  config::sunshine.flags.reset().set(config::flag::PIN_STDIN);
+  config::sunshine.flags.reset().set(config::flag::PIN_STDIN, !ingest);
   config::nvhttp.sunshine_name = "Sunshine Loopback GameStream";
   config::stream.dscp_tagging = false;
   config::input.mouse = false;
@@ -256,7 +267,7 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
   config::input.native_pen_touch = false;
 
   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
-  BOOST_LOG(info) << "Loopback GameStream: synthetic Desktop only at 127.0.0.1 (base port " << config::sunshine.port << ")";
+  BOOST_LOG(info) << "Loopback GameStream: " << (ingest ? "encoded stdin" : "synthetic Desktop") << " only at 127.0.0.1 (base port " << config::sunshine.port << ")";
   if (http::init()) {
     BOOST_LOG(error) << "Could not initialize Loopback GameStream TLS identity";
     return 1;
@@ -273,6 +284,14 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
   #ifdef _WIN32
   SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
   #endif
+  std::jthread ingest_reader;
+  if (ingest) {
+    ingest_reader = loopback_ingest::start_pipe();
+    if (!ingest_reader.joinable()) {
+      BOOST_LOG(error) << "Loopback GameStream ingest requires an inherited byte-mode stdin pipe";
+      return 2;
+    }
+  }
   task_pool.start(1);
 
   std::promise<bool> rtsp_bound;
@@ -292,7 +311,7 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
     }
   }};
   const bool started_rtsp = rtsp_result.get();
-  if (started_rtsp && !shutdown->peek()) {
+  if (started_rtsp && !shutdown->view(std::chrono::milliseconds {0})) {
     std::jthread nvhttp_thread {[&] {
       try {
         nvhttp::start();
@@ -305,6 +324,10 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
     shutdown->view();
   }
   rtsp_thread.join();
+  if (ingest_reader.joinable()) {
+    ingest_reader.request_stop();
+    ingest_reader.join();
+  }
   task_pool.stop();
   task_pool.join();
   return started_rtsp ? lifetime::desired_exit_code.load() : 1;
@@ -319,7 +342,8 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
  * @return Process or platform callback exit code.
  */
 int main(int argc, char *argv[]) {
-  const bool loopback = argc > 1 && argv[1] == "--loopback-gamestream"sv;
+  const bool ingest = argc > 1 && argv[1] == "--loopback-gamestream-ingest"sv;
+  const bool loopback = ingest || (argc > 1 && argv[1] == "--loopback-gamestream"sv);
 #if !defined(_WIN32) || (!defined(_M_X64) && !defined(__x86_64__))
   if (loopback) {
     std::cerr << "Loopback GameStream is currently supported only on Windows x64.\n";
@@ -393,9 +417,18 @@ int main(int argc, char *argv[]) {
 
   mail::man = std::make_shared<safe::mail_raw_t>();
 
+  if (argc > 1 && argv[1] == "--rustdesk-capture"sv) {
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    return remote_capture::run(argc, argv);
+#else
+    std::cerr << "RustDesk capture is supported only on Windows x64.\n";
+    return 2;
+#endif
+  }
+
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
   if (loopback) {
-    return run_loopback_gamestream(argc, argv);
+    return run_loopback_gamestream(argc, argv, ingest);
   }
 #endif
 

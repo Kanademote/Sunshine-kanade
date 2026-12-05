@@ -27,6 +27,7 @@
 #include "input.h"
 #include "logging.h"
 #include "loopback_fixture.h"
+#include "loopback_ingest.h"
 #include "network.h"
 #include "platform/common.h"
 #include "process.h"
@@ -542,6 +543,7 @@ namespace stream {
       util::buffer_t<uint8_t *> shards_p;  ///< Pointer table passed to the audio Reed-Solomon encoder.
 
       audio_fec_packet_t fec_packet;  ///< Reusable packet header for audio forward-error-correction shards.
+      bool fec_timestamps_contiguous = false;  ///< Ingest parity is valid only when source timestamps match fixed-duration RTP recovery.
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for audio-socket QoS configuration.
     } audio;  ///< Audio capture configuration for the stream..
 
@@ -1820,7 +1822,12 @@ namespace stream {
 
           frame_fec_latency_logger.first_point_now();
           // If video encryption is enabled, we allocate space for the encryption header before each shard
-          auto shards = fec::encode(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          auto min_parity_shards = session->config.minRequiredFecPackets;
+          if (config::loopback_gamestream_ingest) {
+            // The FEC percentage field is only 8 bits (e.g. a one-shard AU can request at most two parity shards).
+            min_parity_shards = std::min(min_parity_shards, static_cast<int>(255 * payload_packets / 100));
+          }
+          auto shards = fec::encode(current_payload, blocksize, fecPercentage, min_parity_shards, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
           frame_fec_latency_logger.second_point_now_and_log();
 
           auto peer_address = session->video.peer.address();
@@ -1996,11 +2003,11 @@ namespace stream {
         break;
       }
 
-      TUPLE_2D_REF(channel_data, packet_data, *packet);
-      auto *session = channel_data;
+      auto *session = packet->first;
+      auto &packet_data = packet->second;
 
       auto sequenceNumber = session->audio.sequenceNumber;
-      auto timestamp = session->audio.timestamp;
+      auto timestamp = packet->source_timestamp_ms.value_or(session->audio.timestamp);
 
       *(std::uint32_t *) iv.data() = util::endian::big<std::uint32_t>(session->audio.avRiKeyId + sequenceNumber);
 
@@ -2017,8 +2024,18 @@ namespace stream {
       audio_packet.rtp.sequenceNumber = util::endian::big(sequenceNumber);
       audio_packet.rtp.timestamp = util::endian::big(timestamp);
 
+      const auto block_index = sequenceNumber % RTPA_DATA_SHARDS;
+      if (packet->source_timestamp_ms) {
+        // Moonlight reconstructs a missing RTP timestamp from the block start and fixed packet duration.
+        // Do not emit misleading parity across gaps in the source clock (e.g. after queue overflow).
+        if (block_index == 0) {
+          session->audio.fec_timestamps_contiguous = true;
+        } else if (timestamp != session->audio.timestamp) {
+          session->audio.fec_timestamps_contiguous = false;
+        }
+      }
       session->audio.sequenceNumber++;
-      session->audio.timestamp += session->config.audio.packetDuration;
+      session->audio.timestamp = timestamp + session->config.audio.packetDuration;
 
       auto peer_address = session->audio.peer.address();
       try {
@@ -2036,13 +2053,13 @@ namespace stream {
 
         auto &fec_packet = session->audio.fec_packet;
         // initialize the FEC header at the beginning of the FEC block
-        if (sequenceNumber % RTPA_DATA_SHARDS == 0) {
+        if (block_index == 0) {
           fec_packet.fecHeader.baseSequenceNumber = util::endian::big(sequenceNumber);
           fec_packet.fecHeader.baseTimestamp = util::endian::big(timestamp);
         }
 
         // generate parity shards at the end of the FEC block
-        if ((sequenceNumber + 1) % RTPA_DATA_SHARDS == 0) {
+        if (block_index == RTPA_DATA_SHARDS - 1 && (!packet->source_timestamp_ms || session->audio.fec_timestamps_contiguous)) {
           reed_solomon_encode(rs.get(), shards_p.begin(), RTPA_TOTAL_SHARDS, bytes);
 
           for (auto x = 0; x < RTPA_FEC_SHARDS; ++x) {
@@ -2231,12 +2248,16 @@ namespace stream {
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
       if (msg.contains(expected_payload)) {
         // Match the new PING payload format
-        BOOST_LOG(debug) << "Received ping [v2] from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
+        if (!config::loopback_gamestream_ingest) {
+          BOOST_LOG(debug) << "Received ping [v2] from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
+        }
       } else if (!(session->config.mlFeatureFlags & ML_FF_SESSION_ID_V1) && msg == "PING"sv) {
         // Match the legacy fixed PING payload only if the new type is not supported
         BOOST_LOG(debug) << "Received ping [v1] from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
       } else {
-        BOOST_LOG(debug) << "Received non-ping from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
+        if (!config::loopback_gamestream_ingest) {
+          BOOST_LOG(debug) << "Received non-ping from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
+        }
         current_time = std::chrono::steady_clock::now();
         continue;
       }
@@ -2273,6 +2294,15 @@ namespace stream {
     auto address = session->video.peer.address();
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
 
+    if (config::loopback_gamestream_ingest) {
+      BOOST_LOG(info) << "Loopback GameStream ingest video peer: " << session->video.peer;
+      const auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
+      const auto block_payload = blocksize - sizeof(video_packet_raw_t);
+      // Four FEC blocks can each describe at most 1023 packets in the wire header.
+      const auto max_payload = 4 * 1023 * block_payload - sizeof(video_short_frame_header_t);
+      loopback_ingest::video(session->mail, session, max_payload);
+      return;
+    }
     if (config::loopback_gamestream) {
       loopback_fixture::video(session->mail, session->config.monitor, session);
       return;
@@ -2290,7 +2320,10 @@ namespace stream {
   void audioThread(session_t *session) {
     platf::set_thread_name("session::audio");
     auto fg = util::fail_guard([&]() {
-      session::stop(*session);
+      // Ingress supports video-only even when the local client never opens its audio channel.
+      if (!config::loopback_gamestream_ingest) {
+        session::stop(*session);
+      }
     });
 
     while_starting_do_nothing(session->state);
@@ -2305,6 +2338,11 @@ namespace stream {
     auto address = session->audio.peer.address();
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, config::stream.dscp_tagging && session->config.audioQosType != 0);
 
+    if (config::loopback_gamestream_ingest) {
+      BOOST_LOG(info) << "Loopback GameStream ingest audio peer: " << session->audio.peer;
+      loopback_ingest::audio(session->mail, session, session->config.audio.packetDuration);
+      return;
+    }
     if (config::loopback_gamestream) {
       loopback_fixture::audio(session->mail, session->config.audio, session);
       return;
@@ -2343,6 +2381,9 @@ namespace stream {
       }
 
       session.shutdown_event->raise(true);
+      if (config::loopback_gamestream_ingest) {
+        loopback_ingest::stop_session();
+      }
     }
 
     /**

@@ -1254,6 +1254,12 @@ namespace nvhttp {
       response->close_connection_after_response = true;
     });
 
+    if (config::loopback_gamestream_ingest) {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Ingest requires an already paired client");
+      return;
+    }
+
     auto args = request->parse_query_string();
     if (args.find("uniqueid"s) == std::end(args)) {
       tree.put("root.<xmlattr>.status_code", 400);
@@ -1882,7 +1888,16 @@ namespace nvhttp {
       if (http::unique_id.empty()) {
         throw std::runtime_error("Invalid Loopback GameStream pairing state");
       }
-      if (!fs::exists(config::nvhttp.file_state)) {
+      if (config::loopback_gamestream_ingest) {
+        std::lock_guard lock {client_auth_mutex()};
+        const bool has_enabled_pairing = std::ranges::any_of(client_root.named_devices, [](const auto &device) {
+          const auto certificate = device.enabled ? crypto::x509(device.cert) : crypto::x509_t {};
+          return certificate && is_client_enabled(certificate.get());
+        });
+        if (!fs::exists(config::nvhttp.file_state) || !has_enabled_pairing) {
+          throw std::runtime_error("Loopback GameStream ingest requires an existing enabled client pairing");
+        }
+      } else if (!fs::exists(config::nvhttp.file_state)) {
         save_state();
         if (!fs::exists(config::nvhttp.file_state)) {
           throw std::runtime_error("Could not persist Loopback GameStream identity");

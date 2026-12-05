@@ -49,6 +49,7 @@ using D3DKMT_GPU_PREFERENCE_QUERY_STATE = _D3DKMT_GPU_PREFERENCE_QUERY_STATE;  /
 #include "src/display_device.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/remote_capture.h"
 #include "src/video.h"
 
 namespace platf {
@@ -83,7 +84,9 @@ namespace platf::dxgi {
         // We try this twice, in case we still get an error on reinitialization
         for (int x = 0; x < 2; ++x) {
           // Ensure we can duplicate the current display
-          syncThreadDesktop();
+          if (!syncThreadDesktop() && remote_capture::desktop_guard_active()) {
+            return -1;
+          }
 
           status = output5->DuplicateOutput1((IUnknown *) display->device.get(), 0, supported_formats.size(), supported_formats.data(), &dup);
           if (SUCCEEDED(status)) {
@@ -111,7 +114,9 @@ namespace platf::dxgi {
 
         for (int x = 0; x < 2; ++x) {
           // Ensure we can duplicate the current display
-          syncThreadDesktop();
+          if (!syncThreadDesktop() && remote_capture::desktop_guard_active()) {
+            return -1;
+          }
 
           status = output1->DuplicateOutput((IUnknown *) display->device.get(), &dup);
           if (SUCCEEDED(status)) {
@@ -266,8 +271,11 @@ namespace platf::dxgi {
       // This will return false if the HDR state changes or for any number of other
       // display or GPU changes. We should reinit to examine the updated state of
       // the display subsystem. It is recommended to call this once per frame.
+      if (remote_capture::desktop_guard_active() && !remote_capture::capture_context_valid()) {
+        return capture_e::capture_error;
+      }
       if (!factory->IsCurrent()) {
-        return platf::capture_e::reinit;
+        return remote_capture::desktop_guard_active() ? capture_e::capture_error : platf::capture_e::reinit;
       }
 
       platf::capture_e status = capture_e::ok;
@@ -338,6 +346,16 @@ namespace platf::dxgi {
         }
       }
 
+      if (remote_capture::desktop_guard_active()) {
+        if (status == capture_e::reinit || !remote_capture::capture_context_valid()) {
+          return capture_e::capture_error;  // A new duplication session requires a new authorized child.
+        }
+        // A pointer-only DDA update before the first desktop image can contain a dummy texture.
+        if (status == capture_e::ok && capture_format == DXGI_FORMAT_UNKNOWN) {
+          img_out.reset();
+          status = capture_e::timeout;
+        }
+      }
       switch (status) {
         case platf::capture_e::reinit:
         case platf::capture_e::capture_error:
@@ -360,7 +378,7 @@ namespace platf::dxgi {
 
       status = release_snapshot();
       if (status != platf::capture_e::ok) {
-        return status;
+        return remote_capture::desktop_guard_active() ? capture_e::capture_error : status;
       }
     }
 
@@ -420,7 +438,9 @@ namespace platf::dxgi {
       // During enumeration, the caller will do this only once to ensure
       // a consistent view of available outputs.
       if (!enumeration_only) {
-        syncThreadDesktop();
+        if (!syncThreadDesktop() && remote_capture::desktop_guard_active()) {
+          return false;
+        }
       }
 
       status = output1->DuplicateOutput((IUnknown *) device.get(), &dup);
@@ -461,6 +481,10 @@ namespace platf::dxgi {
   }
 
   int display_base_t::init(const ::video::config_t &config, const std::string &display_name) {
+    // Never let a missing target silently select DXGI's first output.
+    if (remote_capture::desktop_guard_active() && (!remote_capture::capture_context_valid() || display_name.empty() || display_name != config::video.output_name)) {
+      return -1;
+    }
     std::once_flag windows_cpp_once_flag;
 
     std::call_once(windows_cpp_once_flag, []() {
@@ -1064,6 +1088,13 @@ namespace platf {
   }
 
   std::vector<std::string> display_names(mem_type_e) {
+    if (remote_capture::desktop_guard_active()) {
+      // Do not probe duplication on other monitors. init() tests this exact output.
+      if (!remote_capture::capture_context_valid()) {
+        return {};
+      }
+      return {config::video.output_name};
+    }
     std::vector<std::string> display_names;
 
     HRESULT status;

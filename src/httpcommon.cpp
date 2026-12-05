@@ -63,7 +63,7 @@ namespace http {
       config::nvhttp.pkey = (dir / ("pkey-"s + unique_id)).string();
     }
 
-    if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
+    if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && (config::loopback_gamestream_ingest || create_creds(config::nvhttp.pkey, config::nvhttp.cert))) {
       return -1;
     }
     if (config::loopback_gamestream) {

@@ -11,6 +11,7 @@
 
 #include <array>
 #include <bitset>
+#include <optional>
 
 namespace stream {
   struct session_t;
@@ -98,10 +99,17 @@ namespace audio {
    * @brief Byte buffer used for encoded audio packet payloads.
    */
   using buffer_t = util::buffer_t<std::uint8_t>;
-  /**
-   * @brief Encoded audio packet paired with its owning stream session.
-   */
-  using packet_t = std::pair<stream::session_t *, buffer_t>;
+
+  /** @brief Encoded audio bound to its owning session and optional source timestamp. */
+  struct packet_t {
+    using first_type = stream::session_t *;  ///< Session pointer type.
+    using second_type = buffer_t;  ///< Payload type.
+
+    first_type first;  ///< Owning stream session.
+    second_type second;  ///< Encoded Opus payload.
+    std::optional<std::uint32_t> source_timestamp_ms {};  ///< Set only by the ingress role.
+  };
+
   /**
    * @brief Shared mailbox reference to the global audio context.
    */

@@ -423,6 +423,9 @@ namespace config {
   /** The dedicated role may only be enabled by the early command-line entry point. */
   extern bool loopback_gamestream;
 
+  /** True only for the CLI loopback role that reads pre-encoded media from inherited stdin. */
+  extern bool loopback_gamestream_ingest;
+
   /** Application ID of the synthetic Desktop advertised by the loopback role. */
   inline constexpr int loopback_desktop_app_id = 1;
 

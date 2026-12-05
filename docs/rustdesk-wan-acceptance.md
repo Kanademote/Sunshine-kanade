@@ -1,0 +1,47 @@
+# Verify a real RustDesk-relayed desktop in Moonlight (Windows x64)
+
+A local animated fixture and a native RustDesk desktop connection are useful controls. Neither proves that the desktop in Moonlight came from the remote machine.
+
+## Where the bytes go
+
+The controlled PC runs the Sunshine capture child. RustDesk reads one encoded H.264 access unit at a time from its stdout, wraps it in an ordinary RustDesk video frame, and sends it on the authenticated desktop connection. On the controller, RustDesk extracts the encoded access unit before local decoding and writes it to the local Sunshine receiver. Moonlight negotiates a separate GameStream session with that receiver. Neither RustDesk endpoint forwards GameStream sockets or RTSP requests across the WAN.
+
+The two local pipes use the same 16-byte record header: bytes 0–3 are ASCII `RDM1`, byte 4 is the type (1 for H.264, 2 reserved for stereo Opus), byte 5 contains only the video keyframe flag (bit 0), and bytes 6–7 are zero. Bytes 8–11 and 12–15 are the little-endian 32-bit payload length and relative source timestamp in milliseconds. The header precedes exactly that many payload bytes. Video is Annex B, up to 4 MiB per record. A decoder joining midstream must wait for SPS and PPS followed by an IDR in the same access unit. Do not treat the keyframe flag alone as proof. The video milestone does not demonstrate audio or input.
+
+For the video-only trial, no local audio is synthesized and Moonlight input must not be injected into the controller desktop. A later audio producer must honor RustDesk's permission to send audio and provide already encoded stereo Opus at the duration negotiated by Moonlight. A 10 ms packet cannot be relabeled as 5 ms. Input travels in the opposite direction to video: translate Moonlight events into authorized RustDesk input for the selected remote display, not into calls to a local input device.
+
+## Before the run
+
+1. Record the RustDesk and Sunshine build revisions on **both** PCs and the Moonlight version. Stage portable packages separately from the installed services; check package hashes on the receiving PC. Keep the existing RustDesk IDs and rendezvous/relay configuration. Do not install a second listener or publish GameStream ports on the WAN.
+2. Use a paired, dedicated portable Moonlight profile on the controller. Select 1280×720, 30 FPS, 8 Mbps, H.264 SDR, and windowed playback to match the fixed source. Do not open a full-screen fixture on the operator's desktop. Keep the receiver's pairing state on the controller only.
+3. Prepare a local HTML page on the controlled PC with a large, easily distinguished counter. Open it on the interactive display actually being captured. Make it periodically reload from disk, with no HTTP server. A control channel independent of the stream (e.g. SSH) changes its displayed value. Do not copy this page to the controller.
+
+### Role-specific launch settings
+
+Pass these settings in the environment of the **test RustDesk processes only**. Do not set machine-wide environment variables or put credentials into a script. Use the same complete CI builds on both ends, including the packaged runtime files next to each executable.
+
+| Process | Required settings |
+| --- | --- |
+| RustDesk on the controlled PC | `RUSTDESK_CAPTURE_PEER` is the controller's expected native ID. `RUSTDESK_CAPTURE_SUNSHINE` is the absolute local path to the capture-capable Sunshine executable. The server passes the authorized primary display to its child; don't start the capture executable as a separate host. |
+| RustDesk on the controller | `RUSTDESK_LOOPBACK_INGEST_PEER` is the controlled PC's expected native ID. Set `RUSTDESK_LOOPBACK_INGEST_SUNSHINE` to the local Sunshine executable and `RUSTDESK_LOOPBACK_INGEST_STATE` to the existing paired receiver directory. Set `RUSTDESK_LOOPBACK_INGEST_PORT` to the paired host's base port (49000 in this trial) and `RUSTDESK_LOOPBACK_INGEST_DISPLAY` to the selected primary display index (default 0). |
+
+Open the connection from the test RustDesk controller with `--connect <controlled-peer-id> --relay`. After authentication, verify that the local Sunshine child is running in ingest mode. Use the RustDesk developer launcher with `--loopback-gamestream stream <receiver-pid> <local-sunshine.exe> <dedicated-moonlight.exe> 49000 --confirm-isolated-profile`; the PID is the receiver's, **not** the remote producer's. Supplying the flag is appropriate only after actually checking the dedicated profile and closing other Moonlight instances.
+
+## Keep a fallback way in
+
+Use a separate management connection to the controlled PC for the duration of the test. Do not run two RustDesk servers advertising the same ID. On a machine with a Windows service, record its initial state and check that nobody else is connected before switching hosts. Stop the service only for the test window; do not uninstall it or change its startup type. Launch the test host in the non-elevated interactive user's session, verify it presents the expected ID, and restore the original service even if login or capture fails. Do not copy service credentials into the test package or pass passwords on the command line.
+
+On the controller, verify that the session window belongs to the new RustDesk package: if a previous GUI handles the connection request, it can show a normal desktop without starting the ingest receiver. Request relay for the test connection and verify the route on that same session. Do not infer it from a prior successful connection.
+
+## What counts as a pass
+
+| Check | Required evidence |
+| --- | --- |
+| Real producer | Controlled PC runs the capture build in its interactive user session while the authorized RustDesk desktop session is active. Record process identity and start/exit, not credentials. |
+| WAN route | The RustDesk controller reports an encrypted relay connection to the expected peer. A second unrelated RustDesk connection is not evidence that the observed media used that relay. |
+| Local receiver | The loopback receiver runs in encoded-ingest mode, not fixture mode. Its PID owns the expected loopback endpoints; the player negotiates against that receiver. |
+| Changing video | After Moonlight starts, change the marker twice on the controlled PC to two fresh, distinct values. Record the matching before/after values from the Moonlight **playback window**, plus timestamps. A single screenshot, title, requested frame rate, or decoding statistic is insufficient. |
+| Input and audio | Report separately. For input, use the player to change a harmless visible control on the remote desktop (not the RustDesk window or SSH). For audio, play a short known signal remotely and verify reception from the Moonlight audio output. Audio-device initialization or a locally generated tone is not that proof. |
+| Disconnect | End the RustDesk session and confirm the test capture and receiver exit and the loopback listeners disappear. Confirm the original RustDesk service remains available. |
+
+If the picture freezes, record the last visible marker and the time of the next remote change. Compare producer, relay, receiver and decoder observations before assigning a cause. Keep failed checks as failures rather than substituting the synthetic feed or native RustDesk rendering. Record any skipped checks explicitly; keep PINs, passwords, pairing keys and unrelated screen content out of the report.

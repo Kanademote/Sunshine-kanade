@@ -443,6 +443,23 @@ namespace safe {
     }
 
     /**
+     * @brief Enqueue without dropping existing records, independently of the default overflow policy.
+     * @param queued_limit Additional per-producer ceiling.
+     * @param args Constructor arguments for the queued value.
+     * @return False without consuming the arguments when the queue is full or stopped.
+     */
+    template<class... Args>
+    bool try_raise(std::size_t queued_limit, Args &&...args) {
+      std::lock_guard ul {_lock};
+      if (!_continue || _queue.size() >= _max_elements || _queue.size() >= queued_limit) {
+        return false;
+      }
+      _queue.emplace_back(std::forward<Args>(args)...);
+      _cv.notify_all();
+      return true;
+    }
+
+    /**
      * @brief Inspect the next queued value without popping it.
      *
      * @return True when a value is available to inspect.

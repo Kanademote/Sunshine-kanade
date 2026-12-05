@@ -59,6 +59,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/permissions.h"
+#include "src/remote_capture.h"
 #include "src/utility.h"
 #include "utf_utils.h"
 
@@ -245,11 +246,14 @@ namespace platf {
    * @brief Synchronize thread desktop.
    */
   HDESK syncThreadDesktop() {
+    if (remote_capture::desktop_guard_active()) {
+      // Never attach this process to a different (possibly secure) desktop.
+      return remote_capture::capture_context_valid() ? GetThreadDesktop(GetCurrentThreadId()) : nullptr;
+    }
     auto hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
     if (!hDesk) {
       auto err = GetLastError();
       BOOST_LOG(error) << "Failed to Open Input Desktop [0x"sv << util::hex(err).to_string_view() << ']';
-
       return nullptr;
     }
 
@@ -259,7 +263,6 @@ namespace platf {
     }
 
     CloseDesktop(hDesk);
-
     return hDesk;
   }
 
@@ -1271,6 +1274,9 @@ namespace platf {
   }
 
   void enable_mouse_keys() {
+    if (remote_capture::desktop_guard_active()) {
+      return;  // The capture-only child must not change the user's input settings.
+    }
     // If there is no mouse connected, enable Mouse Keys to force the cursor to appear
     if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
       BOOST_LOG(info) << "A mouse was not detected. Sunshine will enable Mouse Keys while streaming to force the mouse cursor to appear.";

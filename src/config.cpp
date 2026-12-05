@@ -889,7 +889,8 @@ namespace config {
     {},  // csrf_allowed_origins
   };
 
-  bool loopback_gamestream = false;  ///< Opt-in synthetic host role; never read from normal config.
+  bool loopback_gamestream = false;  ///< Opt-in loopback host role; never read from normal config.
+  bool loopback_gamestream_ingest = false;  ///< Opt-in pre-encoded media source; never read from normal config.
 
   std::optional<std::uint16_t> parse_loopback_port(std::string_view value) {
     if (value.empty()) {

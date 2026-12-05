@@ -363,7 +363,26 @@ jobs:
           $images = @(Get-ChildItem $package -Recurse -File -Filter sunshine.exe)
           if ($images.Count -ne 1) { throw 'Expected exactly one packaged Sunshine executable' }
           $image = $images[0]
+          # A malformed capture invocation must fail before touching a display or emitting media.
+          $captureOut = Join-Path $env:RUNNER_TEMP 'capture-cli.stdout'
+          $capture = Start-Process $image.FullName -ArgumentList '--rustdesk-capture 0 720 30 8000' -WorkingDirectory $image.DirectoryName -RedirectStandardOutput $captureOut -PassThru
+          try {
+            if (!$capture.WaitForExit(10000) -or $capture.ExitCode -ne 2 -or (Get-Item $captureOut).Length -ne 0) { throw 'Unexpected capture CLI result' }
+          } finally {
+            if (!$capture.HasExited) { $capture.Kill(); $capture.WaitForExit() }
+            $capture.Dispose()
+          }
           $state = Join-Path $env:RUNNER_TEMP 'loopback-state'
+          # Ingest must not bootstrap a new identity or silently fall back to the fixture.
+          $unpaired = Join-Path $env:RUNNER_TEMP 'missing-ingest-profile'
+          if (Test-Path -LiteralPath $unpaired) { throw 'Expected unused ingest profile path' }
+          $receiver = Start-Process $image.FullName -ArgumentList "--loopback-gamestream-ingest `"$unpaired`" 49000" -WorkingDirectory $image.DirectoryName -PassThru
+          try {
+            if (!$receiver.WaitForExit(10000) -or $receiver.ExitCode -ne 2 -or (Test-Path -LiteralPath $unpaired)) { throw 'Ingest accepted or created an unpaired profile' }
+          } finally {
+            if (!$receiver.HasExited) { $receiver.Kill(); $receiver.WaitForExit() }
+            $receiver.Dispose()
+          }
           $base = 49000
           $process = Start-Process $image.FullName -ArgumentList "--loopback-gamestream `"$state`" $base" -WorkingDirectory $image.DirectoryName -PassThru
           try {
@@ -463,6 +482,16 @@ jobs:
             build/coverage.xml
             build/tests/test_results.xml
           if-no-files-found: error
+
+      - name: Upload loopback portable ZIP
+        if: inputs.loopback_x64 && matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sunshine-loopback-portable-x64
+          path: artifacts/Sunshine-Windows-AMD64-lite.zip
+          if-no-files-found: error
+          # Store the already-compressed ZIP without recompressing it.
+          compression-level: 0
 
       - name: Package Windows Debug Info
         shell: pwsh

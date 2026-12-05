@@ -29,6 +29,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "loopback_fixture.h"
+#include "loopback_ingest.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "rtsp.h"
@@ -1383,17 +1384,31 @@ namespace rtsp_stream {
         respond(sock, session, &option, 403, "Loopback requires session ID and encrypted control", req->sequenceNumber, {});
         return;
       }
-      if (!loopback_fixture::available()) {
+      // Reserve enough room for the FEC minimum even at the largest supported data-shard count.
+      if (config::loopback_gamestream_ingest && config.minRequiredFecPackets > 8) {
+        respond(sock, session, &option, 400, "Unsupported ingest FEC minimum", req->sequenceNumber, {});
+        return;
+      }
+      if (!config::loopback_gamestream_ingest && !loopback_fixture::available()) {
         respond(sock, session, &option, 503, "Synthetic fixture encoders unavailable", req->sequenceNumber, {});
         return;
       }
-      if (!loopback_fixture::supports(config.monitor, config.audio)) {
+      if (config::loopback_gamestream_ingest) {
+        if (!loopback_ingest::supports(config.monitor, config.audio)) {
+          respond(sock, session, &option, 400, "Ingest requires 1280x720 30 FPS H.264 SDR and stereo", req->sequenceNumber, {});
+          return;
+        }
+      } else if (!loopback_fixture::supports(config.monitor, config.audio)) {
         respond(sock, session, &option, 400, "Unsupported synthetic fixture media settings", req->sequenceNumber, {});
         return;
       }
       loopback_gate = std::unique_lock {rtsp_server->loopback_session_gate};
       if (rtsp_server->current_loopback_launch().get() != &session || rtsp_server->session_count() != 0) {
         respond(sock, session, &option, 409, "No pending synthetic launch", req->sequenceNumber, {});
+        return;
+      }
+      if (config::loopback_gamestream_ingest && !loopback_ingest::claim_session()) {
+        respond(sock, session, &option, 409, "Ingest session already claimed", req->sequenceNumber, {});
         return;
       }
     }
@@ -1406,6 +1421,9 @@ namespace rtsp_stream {
 
       rtsp_server->remove(stream_session);
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
+      if (config::loopback_gamestream_ingest) {
+        loopback_ingest::stop_session();
+      }
       return;
     }
 
@@ -1487,6 +1505,9 @@ namespace rtsp_stream {
    * @brief Write msg details to the log.
    */
   void print_msg(PRTSP_MESSAGE msg) {
+    if (config::loopback_gamestream_ingest) {
+      return;  // Do not log RTSP negotiation details or session tokens in the ingress role.
+    }
     std::string_view type = msg->type == TYPE_RESPONSE ? "RESPONSE"sv : "REQUEST"sv;
 
     std::string_view payload {msg->payload, (size_t) msg->payloadLength};

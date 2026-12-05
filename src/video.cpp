@@ -38,6 +38,10 @@ extern "C" {
 #include "video.h"
 #include "video_capture_groups.h"
 
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+  #include "remote_capture.h"
+#endif
+
 #ifdef _WIN32
 extern "C" {
   #include <libavutil/hwcontext_d3d11va.h>
@@ -2747,6 +2751,24 @@ namespace video {
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
 
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    if (remote_capture::desktop_guard_active()) {
+      // The capture pipe must start every encoder session with the actual desktop, not the keepalive image.
+      for (;;) {
+        if (shutdown_event->peek() || reinit_event.peek() || !images->running()) {
+          return;
+        }
+        if (auto img = images->pop(max_frametime)) {
+          if (session->convert(*img)) {
+            BOOST_LOG(error) << "Could not convert first desktop image"sv;
+            return;
+          }
+          idr_events->raise(true);
+          break;
+        }
+      }
+    } else
+#endif
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
       // even if we timeout waiting on the first frame. This is a relatively large
