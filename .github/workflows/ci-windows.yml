@@ -376,7 +376,9 @@ jobs:
               Start-Sleep -Milliseconds 500
             }
             if (!$ready) { throw 'Missing exact loopback-only HTTP, HTTPS and RTSP listeners' }
-            [xml]$info = (Invoke-WebRequest -NoProxy "http://127.0.0.1:$base/serverinfo" -TimeoutSec 3).Content
+            $content = (Invoke-WebRequest -NoProxy "http://127.0.0.1:$base/serverinfo" -TimeoutSec 3).Content
+            if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
+            [xml]$info = $content
             if ($info.root.LoopbackGameStream -ne '1' -or $info.root.LocalIP -ne '127.0.0.1') { throw 'Wrong role or advertised address' }
           } finally {
             if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
