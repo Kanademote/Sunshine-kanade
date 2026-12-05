@@ -73,7 +73,7 @@ TEST(LoopbackFixtureTest, RejectsUnsupportedAudioLayoutAndDuration) {
   EXPECT_FALSE(loopback_fixture::supports(video_config, audio_config));
 
   audio_config = supported_audio();
-  audio_config.flags.set(audio::CUSTOM_SURROUND_PARAMS);
+  audio_config.flags.set(audio::config_t::CUSTOM_SURROUND_PARAMS);
   EXPECT_FALSE(loopback_fixture::supports(video_config, audio_config));
 
   audio_config = supported_audio();

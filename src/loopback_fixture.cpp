@@ -123,7 +123,7 @@ namespace loopback_fixture {
 
   bool supports(const video::config_t &video_config, const audio::config_t &audio_config) {
     return supports_video(video_config) && audio_config.channels == 2 &&
-           !audio_config.flags.test(audio::CUSTOM_SURROUND_PARAMS) &&
+           !audio_config.flags.test(audio::config_t::CUSTOM_SURROUND_PARAMS) &&
            supports_audio_duration(audio_config.packetDuration);
   }
 
