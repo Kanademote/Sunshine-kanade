@@ -280,8 +280,8 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
   std::jthread rtsp_thread {[&] {
     try {
       rtsp_stream::start(&rtsp_bound);
-    } catch (const std::exception &error) {
-      BOOST_LOG(error) << "Loopback GameStream could not start RTSP: "sv << error.what();
+    } catch (const std::exception &ex) {
+      BOOST_LOG(error) << "Loopback GameStream could not start RTSP: "sv << ex.what();
       lifetime::desired_exit_code.store(1);
       shutdown->raise(true);
       try {
@@ -296,8 +296,8 @@ static int run_loopback_gamestream(int argc, char *argv[]) {
     std::jthread nvhttp_thread {[&] {
       try {
         nvhttp::start();
-      } catch (const std::exception &error) {
-        BOOST_LOG(error) << "Loopback GameStream could not start HTTP(S): "sv << error.what();
+      } catch (const std::exception &ex) {
+        BOOST_LOG(error) << "Loopback GameStream could not start HTTP(S): "sv << ex.what();
         lifetime::desired_exit_code.store(1);
         shutdown->raise(true);
       }

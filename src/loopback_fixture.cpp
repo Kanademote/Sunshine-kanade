@@ -256,7 +256,7 @@ namespace loopback_fixture {
           packet.is_idr()
         );
         output->channel_data = session;
-        output->frame_timestamp = std::chrono::steady_clock::now();
+        output->frame_timestamp = start_time + frame_period * packet.frame_index();
         packets->raise(std::move(output));
         av_packet_unref(packet.av_packet);
       }

@@ -2002,8 +2002,8 @@ namespace nvhttp {
       const auto serve_loopback = [&](boost::asio::io_context &context) {
         try {
           context.run();
-        } catch (const std::exception &error) {
-          BOOST_LOG(error) << "Loopback GameStream HTTP handler failed: "sv << error.what();
+        } catch (const std::exception &ex) {
+          BOOST_LOG(error) << "Loopback GameStream HTTP handler failed: "sv << ex.what();
           lifetime::desired_exit_code.store(1);
           shutdown_event->raise(true);
         }
