@@ -5,6 +5,10 @@ permissions: {}
 on:
   workflow_call:
     inputs:
+      loopback_x64:
+        description: Build only the x64 loopback development artifact with compiler caching
+        type: boolean
+        default: false
       # Azure Artifact Signing account name
       azure_signing_account:
         required: false
@@ -56,17 +60,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Windows-AMD64
-            os: windows-2022
-            arch: x86_64
-            msystem: ucrt64
-            toolchain: ucrt-x86_64
-          - name: Windows-ARM64
-            os: windows-11-arm
-            arch: aarch64
-            msystem: clangarm64
-            toolchain: clang-aarch64
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"name":"Windows-AMD64","os":"windows-2022","arch":"x86_64","msystem":"ucrt64","toolchain":"ucrt-x86_64"}',
+            inputs.loopback_x64 && ' ' || ',{"name":"Windows-ARM64","os":"windows-11-arm","arch":"aarch64","msystem":"clangarm64","toolchain":"clang-aarch64"}')) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -117,6 +114,10 @@ jobs:
               "mingw-w64-${TOOLCHAIN}-MinHook"
               "mingw-w64-${TOOLCHAIN}-nsis"
             )
+          fi
+
+          if [[ "${{ inputs.loopback_x64 }}" == "true" ]]; then
+            dependencies+=("mingw-w64-${TOOLCHAIN}-ccache")
           fi
 
           # do not modify below this line
@@ -198,6 +199,15 @@ jobs:
           # uv.lock pins external artifacts; the reviewed local lizardbyte-common build hook is required.
           uv sync "${uv_sync_args[@]}"  # NOSONAR(githubactions:S8541, githubactions:S8544)
 
+      - name: Restore x64 development compiler cache
+        if: inputs.loopback_x64
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .ccache
+          key: loopback-ucrt64-v1-${{ hashFiles('cmake/**', 'CMakeLists.txt', '.gitmodules') }}-${{ github.sha }}
+          restore-keys: |
+            loopback-ucrt64-v1-${{ hashFiles('cmake/**', 'CMakeLists.txt', '.gitmodules') }}-
+
       - name: Build Windows
         shell: msys2 {0}
         env:
@@ -211,6 +221,11 @@ jobs:
           # setup NodeJS PATH
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
           export PATH="$PATH:$NODEJS_PATH"
+
+          if [[ "${{ inputs.loopback_x64 }}" == "true" ]]; then
+            export CCACHE_DIR="$(cygpath -m "$PWD/.ccache")" CCACHE_MAXSIZE=512M
+            export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+          fi
 
           mkdir -p build
           cmake \
@@ -337,6 +352,36 @@ jobs:
           # move
           mv ./cpack_artifacts/Sunshine.msi ../artifacts/Sunshine-${{ matrix.name }}-installer.msi
           mv ./cpack_artifacts/Sunshine.zip ../artifacts/Sunshine-${{ matrix.name }}-lite.zip
+
+      - name: Smoke test packaged loopback host (no capture or pairing)
+        if: inputs.loopback_x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Join-Path $env:RUNNER_TEMP 'loopback-package'
+          Expand-Archive artifacts/Sunshine-Windows-AMD64-lite.zip $package
+          $images = @(Get-ChildItem $package -Recurse -File -Filter sunshine.exe)
+          if ($images.Count -ne 1) { throw 'Expected exactly one packaged Sunshine executable' }
+          $image = $images[0]
+          $state = Join-Path $env:RUNNER_TEMP 'loopback-state'
+          $base = 49000
+          $process = Start-Process $image.FullName -ArgumentList "--loopback-gamestream `"$state`" $base" -WorkingDirectory $image.DirectoryName -PassThru
+          try {
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 20; ++$attempt) {
+              if ($process.HasExited) { throw "Packaged loopback host exited: $($process.ExitCode)" }
+              $listeners = @(Get-NetTCPConnection -State Listen -OwningProcess $process.Id -ErrorAction SilentlyContinue)
+              if ($listeners.Count -eq 3 -and !($listeners | Where-Object LocalAddress -ne '127.0.0.1') -and
+                  !(Compare-Object ($listeners.LocalPort | Sort-Object) @(48995,49000,49021))) { $ready = $true; break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (!$ready) { throw 'Missing exact loopback-only HTTP, HTTPS and RTSP listeners' }
+            [xml]$info = (Invoke-WebRequest -NoProxy "http://127.0.0.1:$base/serverinfo" -TimeoutSec 3).Content
+            if ($info.root.LoopbackGameStream -ne '1' -or $info.root.LocalIP -ne '127.0.0.1') { throw 'Wrong role or advertised address' }
+          } finally {
+            if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            $process.Dispose()
+          }
 
       - name: Sign Windows installers
         # ARM64 is not currently supported, see https://github.com/Azure/artifact-signing-action/issues/92

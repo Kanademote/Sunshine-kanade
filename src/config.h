@@ -7,6 +7,7 @@
 // standard includes
 #include <bitset>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -418,6 +419,19 @@ namespace config {
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern sunshine_t sunshine;
+
+  /** The dedicated role may only be enabled by the early command-line entry point. */
+  extern bool loopback_gamestream;
+
+  /** Application ID of the synthetic Desktop advertised by the loopback role. */
+  inline constexpr int loopback_desktop_app_id = 1;
+
+  /**
+   * @brief Parse the base port of the loopback role without any config-file overrides.
+   * @param value Decimal port argument.
+   * @return Port if all listener offsets are valid, otherwise empty.
+   */
+  std::optional<std::uint16_t> parse_loopback_port(std::string_view value);
 
 #ifdef SUNSHINE_TESTS
   /**

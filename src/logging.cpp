@@ -273,6 +273,9 @@ namespace logging {
       << "    --help                    | print help"sv << std::endl
       << "    --creds username password | set user credentials for the Web manager"sv << std::endl
       << "    --version                 | print the version of sunshine"sv << std::endl
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+      << "    --loopback-gamestream <state-dir> [base-port] | run a dedicated local synthetic Desktop host"sv << std::endl
+#endif
       << std::endl
       << "    flags"sv << std::endl
       << "        -0 | Read PIN from stdin"sv << std::endl

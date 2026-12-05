@@ -20,6 +20,21 @@
 
 using namespace std::literals;
 
+/** @brief Every native GameStream port offset must fit the nonprivileged port range. */
+TEST(ConfigLoopbackPortTest, AcceptsInclusiveBoundsAndStockPort) {
+  EXPECT_EQ(config::parse_loopback_port("1029").value_or(0), 1029);
+  EXPECT_EQ(config::parse_loopback_port("47989").value_or(0), 47989);
+  EXPECT_EQ(config::parse_loopback_port("65514").value_or(0), 65514);
+}
+
+/** @brief CLI port parsing requires a complete bounded decimal value. */
+TEST(ConfigLoopbackPortTest, RejectsInvalidPortArguments) {
+  constexpr std::array invalid {""sv, "1028"sv, "65515"sv, "65536"sv, "0"sv, "-47989"sv, "+47989"sv, " 47989"sv, "47989 "sv, "0xbb75"sv, "47989x"sv, "42949672960"sv};
+  for (const auto value : invalid) {
+    EXPECT_FALSE(config::parse_loopback_port(value)) << value;
+  }
+}
+
 /**
  * @brief Preparation commands own their command strings and copy privilege settings.
  */

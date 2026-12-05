@@ -1865,6 +1865,10 @@ namespace input {
     }
   }
 
+  bool is_valid_packet(std::span<const std::uint8_t> packet) {
+    return validate_input_packet(packet);
+  }
+
   /**
    * @brief Enumerates supported batch result options.
    */

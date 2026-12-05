@@ -3,12 +3,14 @@
  * @brief Definitions for the main entry point for Sunshine.
  */
 // standard includes
+#include <array>
 #include <cerrno>
 #include <codecvt>
 #include <csignal>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 
 // platform includes
@@ -38,10 +40,12 @@
 #include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
+#include "loopback_fixture.h"
 #include "main.h"
 #include "nvhttp.h"
 #include "platform/permissions.h"
 #include "process.h"
+#include "rtsp.h"
 #include "system_tray.h"
 #include "upnp.h"
 #include "video.h"
@@ -171,6 +175,142 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
   BOOST_LOG(info) << "Main loop has exited"sv;
 }
 
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+/**
+ * @brief Run a standalone IPv4 loopback-only synthetic GameStream host.
+ * @param argc Process argument count (no normal configuration arguments allowed).
+ * @param argv Process arguments, including state directory and optional base port.
+ * @return Nonzero for invalid arguments or failed startup.
+ */
+static int run_loopback_gamestream(int argc, char *argv[]) {
+  namespace fs = std::filesystem;
+
+  if ((argc != 3 && argc != 4) || !*argv[2]) {
+    std::cerr << "Usage: sunshine --loopback-gamestream <state-dir> [base-port]\n";
+    return 2;
+  }
+  if (argc == 4) {
+    const auto port = config::parse_loopback_port(argv[3]);
+    if (!port) {
+      std::cerr << "Loopback GameStream base port must be a decimal number in 1029..65514\n";
+      return 2;
+    }
+    config::sunshine.port = *port;
+  }
+
+  if (!loopback_fixture::available()) {
+    std::cerr << "Loopback GameStream requires the libx264 and Opus encoders.\n";
+    return 1;
+  }
+
+  HANDLE state_lock = INVALID_HANDLE_VALUE;
+  const auto release_state_lock = util::fail_guard([&] {
+    if (state_lock != INVALID_HANDLE_VALUE) {
+      CloseHandle(state_lock);
+    }
+  });
+  try {
+    const auto directory = fs::absolute(fs::path {argv[2]});
+    fs::create_directories(directory);
+    const auto state_dir = fs::canonical(directory);
+    // Keep two sidecars from changing the same TLS and pairing state even when
+    // launched with different base ports. This file never contains secrets.
+    state_lock = CreateFileW((state_dir / "loopback.lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION lock_info {};
+    if (state_lock == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(state_lock, &lock_info) || (lock_info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || lock_info.nNumberOfLinks != 1) {
+      std::cerr << "Loopback GameStream state directory is in use or its lock is unsafe.\n";
+      return 2;
+    }
+    constexpr std::array files {"loopback-key.pem", "loopback-cert.pem", "loopback-pairings.json", "loopback-gamestream.log"};
+    for (const auto *file : files) {
+      const auto status = fs::symlink_status(state_dir / file);
+      if (fs::exists(status) && !fs::is_regular_file(status)) {
+        std::cerr << "Loopback GameStream refuses a non-regular state file: " << file << '\n';
+        return 2;
+      }
+      if (fs::is_regular_file(status) && fs::hard_link_count(state_dir / file) != 1) {
+        std::cerr << "Loopback GameStream refuses a hard-linked state file: " << file << '\n';
+        return 2;
+      }
+    }
+
+    config::nvhttp.pkey = (state_dir / files[0]).string();
+    config::nvhttp.cert = (state_dir / files[1]).string();
+    config::nvhttp.file_state = (state_dir / files[2]).string();
+    config::sunshine.log_file = (state_dir / files[3]).string();
+  } catch (const std::exception &error) {
+    std::cerr << "Cannot configure Loopback GameStream state: " << error.what() << '\n';
+    return 2;
+  }
+
+  config::loopback_gamestream = true;
+  config::sunshine.address_family = "ipv4";
+  config::sunshine.bind_address = "127.0.0.1";
+  config::sunshine.system_tray = false;
+  config::sunshine.flags.reset().set(config::flag::PIN_STDIN);
+  config::nvhttp.sunshine_name = "Sunshine Loopback GameStream";
+  config::stream.dscp_tagging = false;
+  config::input.mouse = false;
+  config::input.keyboard = false;
+  config::input.controller = false;
+  config::input.native_pen_touch = false;
+
+  auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
+  BOOST_LOG(info) << "Loopback GameStream: synthetic Desktop only at 127.0.0.1 (base port " << config::sunshine.port << ")";
+  if (http::init()) {
+    BOOST_LOG(error) << "Could not initialize Loopback GameStream TLS identity";
+    return 1;
+  }
+  reed_solomon_init();
+
+  const auto shutdown = mail::man->event<bool>(mail::shutdown);
+  on_signal(SIGINT, [shutdown]() {
+    shutdown->raise(true);
+  });
+  on_signal(SIGTERM, [shutdown]() {
+    shutdown->raise(true);
+  });
+  #ifdef _WIN32
+  SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+  #endif
+  task_pool.start(1);
+
+  std::promise<bool> rtsp_bound;
+  auto rtsp_result = rtsp_bound.get_future();
+  std::jthread rtsp_thread {[&] {
+    try {
+      rtsp_stream::start(&rtsp_bound);
+    } catch (const std::exception &error) {
+      BOOST_LOG(error) << "Loopback GameStream could not start RTSP: "sv << error.what();
+      lifetime::desired_exit_code.store(1);
+      shutdown->raise(true);
+      try {
+        rtsp_bound.set_value(false);
+      } catch (const std::future_error &) {
+        // The listen socket became ready before a later startup operation failed.
+      }
+    }
+  }};
+  const bool started_rtsp = rtsp_result.get();
+  if (started_rtsp && !shutdown->peek()) {
+    std::jthread nvhttp_thread {[&] {
+      try {
+        nvhttp::start();
+      } catch (const std::exception &error) {
+        BOOST_LOG(error) << "Loopback GameStream could not start HTTP(S): "sv << error.what();
+        lifetime::desired_exit_code.store(1);
+        shutdown->raise(true);
+      }
+    }};
+    shutdown->view();
+  }
+  rtsp_thread.join();
+  task_pool.stop();
+  task_pool.join();
+  return started_rtsp ? lifetime::desired_exit_code.load() : 1;
+}
+#endif
+
 /**
  * @brief Run the main application or worker loop.
  *
@@ -179,6 +319,13 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
  * @return Process or platform callback exit code.
  */
 int main(int argc, char *argv[]) {
+  const bool loopback = argc > 1 && argv[1] == "--loopback-gamestream"sv;
+#if !defined(_WIN32) || (!defined(_M_X64) && !defined(__x86_64__))
+  if (loopback) {
+    std::cerr << "Loopback GameStream is currently supported only on Windows x64.\n";
+    return 2;
+  }
+#endif
 #ifdef __linux__
   const bool privileged_execution = getauxval(AT_SECURE) != 0 || platf::has_elevated_privileges(true);
   if (privileged_execution && !platf::sanitize_process_environment()) {
@@ -245,6 +392,12 @@ int main(int argc, char *argv[]) {
 #pragma GCC diagnostic pop
 
   mail::man = std::make_shared<safe::mail_raw_t>();
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+  if (loopback) {
+    return run_loopback_gamestream(argc, argv);
+  }
+#endif
 
   // parse config file
   if (config::parse(argc, argv)) {
@@ -494,7 +647,7 @@ int main(int argc, char *argv[]) {
 
   std::jthread httpThread {nvhttp::start};
   std::jthread configThread {confighttp::start};
-  std::jthread rtspThread {rtsp_stream::start};
+  std::jthread rtspThread {rtsp_stream::start, nullptr};
 
 #ifdef _WIN32
   // If we're using the default port and GameStream is enabled, warn the user

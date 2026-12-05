@@ -61,7 +61,6 @@ using namespace std::literals;
 constexpr auto CA_DIR = "credentials";  ///< Subdirectory under app data that stores Sunshine credentials.
 const std::string PRIVATE_KEY_FILE = std::string(CA_DIR) + "/cakey.pem";  ///< Relative path to the persisted private key PEM file.
 const std::string CERTIFICATE_FILE = std::string(CA_DIR) + "/cacert.pem";  ///< Relative path to the persisted certificate PEM file.
-const std::string APPS_JSON_PATH = platf::appdata().string() + "/apps.json";  ///< Default path to the applications JSON file.
 
 namespace config {
 
@@ -814,7 +813,7 @@ namespace config {
   stream_t stream {
     10s,  // ping_timeout
 
-    APPS_JSON_PATH,
+    {},  // file_apps is set by normal config parsing
 
     20,  // fecPercentage
 
@@ -878,17 +877,33 @@ namespace config {
     {},  // Username
     {},  // Password
     {},  // Password Salt
-    platf::appdata().string() + "/sunshine.conf",  // config file
+    {},  // config file (normal role only)
     {},  // cmd args
     47989,  // Base port number
     "ipv4",  // Address family
     {},  // Bind address
-    platf::appdata().string() + "/sunshine.log",  // log file
+    {},  // log file
     false,  // notify_pre_releases
     true,  // system_tray
     {},  // prep commands
     {},  // csrf_allowed_origins
   };
+
+  bool loopback_gamestream = false;  ///< Opt-in synthetic host role; never read from normal config.
+
+  std::optional<std::uint16_t> parse_loopback_port(std::string_view value) {
+    if (value.empty()) {
+      return std::nullopt;
+    }
+
+    unsigned int port {};
+    const auto end = value.data() + value.size();
+    const auto [ptr, error] = std::from_chars(value.data(), end, port);
+    if (error != std::errc {} || ptr != end || port < 1024 - nvhttp::PORT_HTTPS || port > 65535 - rtsp_stream::RTSP_SETUP_PORT) {
+      return std::nullopt;
+    }
+    return static_cast<std::uint16_t>(port);
+  }
 
   /**
    * @brief Return whether a character terminates a configuration line.
@@ -2032,6 +2047,10 @@ namespace config {
    * @brief Parse serialized text into the corresponding runtime representation.
    */
   int parse(int argc, char *argv[]) {
+    const auto appdata = platf::appdata();
+    sunshine.config_file = (appdata / "sunshine.conf").string();
+    sunshine.log_file = (appdata / "sunshine.log").string();
+    stream.file_apps = (appdata / "apps.json").string();
     config_map_t cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;

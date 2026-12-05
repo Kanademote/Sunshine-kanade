@@ -26,6 +26,7 @@
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
+#include "loopback_fixture.h"
 #include "network.h"
 #include "platform/common.h"
 #include "process.h"
@@ -563,6 +564,7 @@ namespace stream {
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
+    std::uint64_t discarded_input_packets = 0;  ///< Valid decrypted input packets counted without forwarding or injection.
 
     safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
     safe::signal_t controlEnd;  ///< Signal raised when the control channel exits.
@@ -747,6 +749,9 @@ namespace stream {
 
     auto cb = _map_type_cb.find(type);
     if (cb == std::end(_map_type_cb)) {
+      if (config::loopback_gamestream) {
+        return;  // Do not log arbitrary control data in the synthetic role.
+      }
       BOOST_LOG(debug)
         << "type [Unknown] { "sv << util::hex(type).to_string_view() << " }"sv << std::endl
         << "---data---"sv << std::endl
@@ -1185,6 +1190,24 @@ namespace stream {
   }
 
   /**
+   * @brief Consume decrypted game input without recording its contents in loopback mode.
+   * @param session Streaming session receiving the input.
+   * @param plaintext Decrypted input packet (ownership passes to the native input backend).
+   */
+  void handle_control_input(session_t &session, std::vector<std::uint8_t> &&plaintext) {
+    if (config::loopback_gamestream) {
+      if (input::is_valid_packet(plaintext)) {
+        ++session.discarded_input_packets;
+        if (session.discarded_input_packets == 1) {
+          BOOST_LOG(info) << "Loopback GameStream: received input (count only, not injected)"sv;
+        }
+      }
+      return;
+    }
+    input::passthrough(session.input, std::move(plaintext));
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1203,6 +1226,9 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_LOSS_STATS], [&](session_t *session, const std::string_view &payload) {
+      if (config::loopback_gamestream && payload.size() < 4 * sizeof(std::int32_t)) {
+        return;
+      }
       auto stats = (int32_t *) payload.data();
       auto count = stats[0];
       std::chrono::milliseconds t {stats[1]};
@@ -1225,6 +1251,13 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
+      if (config::loopback_gamestream) {
+        if (payload.size() >= 2 * sizeof(std::int64_t)) {
+          session->video.idr_events->raise(true);
+        }
+        return;
+      }
+
       auto frames = (std::int64_t *) payload.data();
       auto firstFrame = frames[0];
       auto lastFrame = frames[1];
@@ -1237,7 +1270,7 @@ namespace stream {
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
 
-    server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
+    server->map(packetTypes[IDX_INPUT_DATA], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_INPUT_DATA]"sv;
 
       auto tagged_cipher_length = util::endian::big(*(int32_t *) payload.data());
@@ -1260,19 +1293,22 @@ namespace stream {
         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
       }
 
-      input::passthrough(session->input, std::move(plaintext));
+      handle_control_input(*session, std::move(plaintext));
     });
 
     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_ENCRYPTED]"sv;
 
+      if (payload.size() < sizeof(control_encrypted_t) - sizeof(std::uint16_t)) {
+        return;
+      }
       auto header = (control_encrypted_p) (payload.data() - 2);
 
       auto length = util::endian::little(header->length);
       auto seq = util::endian::little(header->seq);
 
-      if (length < (16 + 4 + 4)) {
-        BOOST_LOG(warning) << "Control: Runt packet"sv;
+      if (length < crypto::cipher::tag_size + sizeof(seq) + sizeof(control_header_v2) || length > payload.size() - sizeof(header->length)) {
+        BOOST_LOG(warning) << "Control: Invalid encrypted packet length"sv;
         return;
       }
 
@@ -1311,8 +1347,12 @@ namespace stream {
         return;
       }
 
-      auto type = *(std::uint16_t *) plaintext.data();
-      std::string_view next_payload {(char *) plaintext.data() + 4, plaintext.size() - 4};
+      if (plaintext.size() < sizeof(control_header_v2)) {
+        return;
+      }
+      std::uint16_t type;
+      std::memcpy(&type, plaintext.data(), sizeof(type));
+      std::string_view next_payload {reinterpret_cast<const char *>(plaintext.data()) + sizeof(control_header_v2), plaintext.size() - sizeof(control_header_v2)};
 
       if (type == packetTypes[IDX_ENCRYPTED]) {
         BOOST_LOG(error) << "Bad packet type [IDX_ENCRYPTED] found"sv;
@@ -1323,7 +1363,7 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext));
+        handle_control_input(*session, std::move(plaintext));
       } else {
         server->call(type, session, next_payload, true);
       }
@@ -1402,7 +1442,7 @@ namespace stream {
       }
 
       // Don't break until any pending sessions either expire or connect
-      if (proc::proc.running() == 0 && !has_session_awaiting_peer) {
+      if (!config::loopback_gamestream && proc::proc.running() == 0 && !has_session_awaiting_peer) {
         BOOST_LOG(info) << "Process terminated"sv;
         break;
       }
@@ -2174,11 +2214,18 @@ namespace stream {
     auto current_time = start_time;
 
     while (current_time - start_time < config::stream.ping_timeout) {
-      auto delta_time = current_time - start_time;
-
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
+      if (config::loopback_gamestream && session->shutdown_event->peek()) {
+        return -1;
+      }
+      auto time_left = config::stream.ping_timeout - (current_time - start_time);
+      auto wait = config::loopback_gamestream ? std::min(time_left, std::chrono::steady_clock::duration {100ms}) : time_left;
+      auto msg_opt = messages->pop(wait);
       if (!msg_opt) {
-        break;
+        if (!config::loopback_gamestream) {
+          break;
+        }
+        current_time = std::chrono::steady_clock::now();
+        continue;
       }
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
@@ -2226,6 +2273,11 @@ namespace stream {
     auto address = session->video.peer.address();
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
 
+    if (config::loopback_gamestream) {
+      loopback_fixture::video(session->mail, session->config.monitor, session);
+      return;
+    }
+
     BOOST_LOG(debug) << "Start capturing Video"sv;
     video::capture(session->mail, session->config.monitor, session);
   }
@@ -2252,6 +2304,11 @@ namespace stream {
     // Enable local prioritization and QoS tagging on audio traffic if requested by the client
     auto address = session->audio.peer.address();
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, config::stream.dscp_tagging && session->config.audioQosType != 0);
+
+    if (config::loopback_gamestream) {
+      loopback_fixture::audio(session->mail, session->config.audio, session);
+      return;
+    }
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
     audio::capture(session->mail, session->config.audio, session);
@@ -2312,6 +2369,15 @@ namespace stream {
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
+      if (config::loopback_gamestream) {
+        // The media queues still hold pointers to this session. Stop their consumers
+        // before returning to RTSP, which releases the owning shared pointer.
+        session.broadcast_ref.release();
+        --running_sessions;
+        BOOST_LOG(info) << "Loopback GameStream: discarded input packet count = "sv << session.discarded_input_packets;
+        return;
+      }
+
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input);
@@ -2343,7 +2409,9 @@ namespace stream {
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
-      session.input = input::alloc(session.mail, session.input_session_id);
+      if (!config::loopback_gamestream) {
+        session.input = input::alloc(session.mail, session.input_session_id);
+      }
 
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {
@@ -2352,12 +2420,6 @@ namespace stream {
 
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
-
-      // Insert this session into the session list
-      {
-        auto lg = session.broadcast_ref->control_server._sessions.lock();
-        session.broadcast_ref->control_server._sessions->push_back(&session);
-      }
 
       auto addr = boost::asio::ip::make_address(addr_string);
       session.video.peer.address(addr);
@@ -2368,13 +2430,24 @@ namespace stream {
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
 
+      // Serialize with the control worker's final session sweep. If process
+      // shutdown wins, no worker will be available to signal controlEnd.
+      {
+        auto &sessions = session.broadcast_ref->control_server._sessions;
+        auto lg = sessions.lock();
+        if (config::loopback_gamestream && mail::man->event<bool>(mail::shutdown)->peek()) {
+          return -1;
+        }
+        sessions->push_back(&session);
+      }
+
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};
 
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
       // If this is the first session, invoke the platform callbacks
-      if (++running_sessions == 1) {
+      if (++running_sessions == 1 && !config::loopback_gamestream) {
         platf::streaming_will_start();
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
         system_tray::update_tray_playing(proc::proc.get_last_run_app_name());

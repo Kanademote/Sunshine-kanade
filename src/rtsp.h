@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <string>
 
 // local includes
@@ -114,8 +115,9 @@ namespace rtsp_stream {
    * @brief Queue a launch session until the RTSP client connects.
    *
    * @param launch_session Session state prepared by the GameStream launch handler.
+   * @return Whether the pending launch was accepted.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
 
   /**
    * @brief Clear state for the specified launch session.
@@ -142,6 +144,7 @@ namespace rtsp_stream {
 
   /**
    * @brief Runs the RTSP server loop.
+   * @param listener_ready Optional result signaled once the native TCP listener binds or fails.
    */
-  void start();
+  void start(std::promise<bool> *listener_ready = nullptr);
 }  // namespace rtsp_stream

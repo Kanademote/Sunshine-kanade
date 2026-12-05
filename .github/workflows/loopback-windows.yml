@@ -1,0 +1,19 @@
+---
+name: Loopback GameStream Windows x64
+on:
+  push:
+    branches: [feat/loopback-gamestream]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: loopback-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      loopback_x64: true
+      publish_release: 'false'
+      release_commit: ${{ github.sha }}
+      release_version: '0.0.0'

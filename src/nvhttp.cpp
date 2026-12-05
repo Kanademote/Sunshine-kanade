@@ -11,8 +11,12 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <iostream>
+#include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 // lib includes
@@ -26,6 +30,7 @@
 // local includes
 #include "config.h"
 #include "display_device.h"
+#include "entry_handler.h"
 #include "file_handler.h"
 #include "globals.h"
 #include "httpcommon.h"
@@ -40,6 +45,10 @@
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
+
+#ifdef _WIN32
+  #include <windows.h>
+#endif
 
 using namespace std::literals;
 
@@ -85,7 +94,39 @@ namespace nvhttp {
     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
 
+    /**
+     * @brief Obtain the TLS peer certificate for a request from the current loopback connection.
+     * @param request The HTTP request, whose endpoint identifies the live accepted connection.
+     * @return Client certificate, or empty if the connection no longer has a verified identity.
+     * @pre Called on the single loopback HTTPS context thread.
+     */
+    crypto::x509_t loopback_peer_certificate(const Request &request) const {
+      auto entry = loopback_connections.find(request.remote_endpoint());
+      if (entry != loopback_connections.end()) {
+        if (auto connection = entry->second.lock()) {
+          return peer_certificate(connection->socket->native_handle());
+        }
+      }
+      return {};
+    }
+
+    /**
+     * @brief Get an owning reference to the remote TLS certificate.
+     * @param ssl Native SSL connection handle.
+     * @return The client certificate, or empty when absent.
+     */
+    static crypto::x509_t peer_certificate(SSL *ssl) {
+      return crypto::x509_t {
+#if OPENSSL_VERSION_MAJOR >= 3
+        SSL_get1_peer_certificate(ssl)
+#else
+        SSL_get_peer_certificate(ssl)
+#endif
+      };
+    }
+
   protected:
+    std::map<boost::asio::ip::tcp::endpoint, std::weak_ptr<Connection>> loopback_connections;  ///< Live verified loopback connections; accessed only on their HTTPS context.
     boost::asio::ssl::context context {boost::asio::ssl::context::tls_server};  ///< TLS server context configured with Sunshine's certificate and protocol policy.
 
     /**
@@ -114,6 +155,14 @@ namespace nvhttp {
         if (verify && !verify(session->connection->socket->native_handle())) {
           this->write(session, on_verify_failed);
         } else {
+          if (config::loopback_gamestream) {
+            std::erase_if(loopback_connections, [](const auto &entry) {
+              return entry.second.expired();
+            });
+            // A local TCP endpoint identifies one live connection to this
+            // acceptor. Do not derive identity from the request IP alone.
+            loopback_connections.insert_or_assign(session->request->remote_endpoint(), session->connection);
+          }
           this->read(session);
         }
       } else if (this->on_error) {
@@ -532,8 +581,10 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    launch_session->client_cert = last_verified_client_cert;
-    launch_session->client_name = last_verified_client_name;
+    if (!config::loopback_gamestream) {
+      launch_session->client_cert = last_verified_client_cert;
+      launch_session->client_name = last_verified_client_name;
+    }
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     std::array<unsigned char, 8> raw_payload;
@@ -947,6 +998,9 @@ namespace nvhttp {
 
     BOOST_LOG(debug) << "METHOD :: "sv << request->method;
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
+    if (config::loopback_gamestream) {
+      return;  // Do not log launch keys or pairing query data in the dedicated role.
+    }
 
     for (auto &[name, val] : request->header) {
       BOOST_LOG(debug) << name << " -- " << val;
@@ -984,6 +1038,94 @@ namespace nvhttp {
       << data.str();
 
     response->close_connection_after_response = true;
+  }
+
+  /**
+   * @brief Read a numeric PIN from a Windows console or redirected pipe without blocking shutdown.
+   * @param deadline Deadline of the active pairing request.
+   * @return The PIN, or no value on cancellation, expiry, or invalid/unavailable stdin.
+   */
+  std::optional<std::string> read_loopback_pin(std::chrono::steady_clock::time_point deadline) {
+#ifdef _WIN32
+    const auto shutdown = mail::man->event<bool>(mail::shutdown);
+    const auto input = GetStdHandle(STD_INPUT_HANDLE);
+    if (!input || input == INVALID_HANDLE_VALUE) {
+      return std::nullopt;
+    }
+    DWORD console_mode = 0;
+    const bool console = GetConsoleMode(input, &console_mode) != 0;
+    if (!console && GetFileType(input) != FILE_TYPE_PIPE) {
+      return std::nullopt;
+    }
+
+    std::cout << "Loopback GameStream: enter the four-digit Moonlight PIN and press Enter: "sv << std::flush;
+    auto end_prompt = util::fail_guard([] {
+      std::cout << std::endl;
+    });
+    std::string pin;
+    bool extra_input = false;
+    while (!shutdown->peek() && std::chrono::steady_clock::now() < deadline) {
+      wchar_t character = 0;
+      if (console) {
+        const auto wait = WaitForSingleObject(input, 100);
+        if (wait == WAIT_TIMEOUT) {
+          continue;
+        }
+        INPUT_RECORD record {};
+        DWORD count = 0;
+        if (wait != WAIT_OBJECT_0 || !ReadConsoleInputW(input, &record, 1, &count) || count != 1) {
+          return std::nullopt;
+        }
+        if (record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown) {
+          continue;
+        }
+        character = record.Event.KeyEvent.uChar.UnicodeChar;
+        if (!character) {
+          continue;
+        }
+        if (character == L'\b') {
+          if (!pin.empty()) {
+            pin.pop_back();
+            std::cout << "\b \b"sv << std::flush;
+          }
+          continue;
+        }
+      } else {
+        DWORD available = 0;
+        if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) {
+          return std::nullopt;
+        }
+        if (!available) {
+          std::this_thread::sleep_for(50ms);
+          continue;
+        }
+        char byte = 0;
+        DWORD count = 0;
+        if (!ReadFile(input, &byte, 1, &count, nullptr) || count != 1) {
+          return std::nullopt;
+        }
+        character = static_cast<unsigned char>(byte);
+        if (character == L'\r') {
+          continue;  // Accept CRLF from a Windows pipe as well as a single LF.
+        }
+      }
+      if (character == L'\n' || character == L'\r') {
+        if (!extra_input && is_valid_pairing_pin(pin)) {
+          return pin;
+        }
+        return std::nullopt;
+      }
+      if (pin.size() == 4 || character < L'0' || character > L'9') {
+        extra_input = true;
+        continue;
+      }
+      pin.push_back(static_cast<char>(character));
+      if (console) {
+        std::cout << '*' << std::flush;
+      }
+    }
+#endif
+    return std::nullopt;
   }
 
   /**
@@ -1056,8 +1198,24 @@ namespace nvhttp {
     }
 
     std::string pin;
-    std::cout << "Please insert pin: "sv;
-    std::getline(std::cin, pin);
+    if (config::loopback_gamestream) {
+      const auto entered = read_loopback_pin(std::chrono::steady_clock::now() + PAIRING_SESSION_TIMEOUT);
+      if (!entered) {
+        std::scoped_lock lock {map_id_sess_mutex()};
+        if (const auto it = map_id_sess.find(unique_id); it != map_id_sess.end() && it->second.async_insert_pin.id == pairing_id) {
+          complete_pairing(it->second, false);
+          map_id_sess.erase(it);
+        }
+        tree.put("root.paired", 0);
+        tree.put("root.<xmlattr>.status_code", 408);
+        tree.put("root.<xmlattr>.status_message", "Local PIN entry expired or was cancelled");
+        return false;
+      }
+      pin = *entered;
+    } else {
+      std::cout << "Please insert pin: "sv;
+      std::getline(std::cin, pin);
+    }
 
     std::scoped_lock lock {map_id_sess_mutex()};
     expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
@@ -1205,6 +1363,9 @@ namespace nvhttp {
   }
 
   uint32_t get_codec_mode_flags() {
+    if (config::loopback_gamestream) {
+      return SCM_H264;
+    }
     const auto &modes = video::probed_codec_modes();
     uint32_t codec_mode_flags = modes.h264 ? SCM_H264 : 0;
     if (modes.h264 && video::last_encoder_probe_supported_yuv444_for_codec[0]) {
@@ -1276,12 +1437,15 @@ namespace nvhttp {
     tree.put("root.uniqueid", http::unique_id);
     tree.put("root.HttpsPort", net::map_port(PORT_HTTPS));
     tree.put("root.ExternalPort", net::map_port(PORT_HTTP));
-    tree.put("root.MaxLumaPixelsHEVC", video::active_hevc_mode > 1 ? "1869449984" : "0");
+    tree.put("root.MaxLumaPixelsHEVC", !config::loopback_gamestream && video::active_hevc_mode > 1 ? "1869449984" : "0");
+    if (config::loopback_gamestream) {
+      tree.put("root.LoopbackGameStream", 1);
+    }
 
     // Only include the MAC address for requests sent from paired clients over HTTPS.
     // For HTTP requests, use a placeholder MAC address that Moonlight knows to ignore.
     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
-      tree.put("root.mac", platf::get_mac_address(net::addr_to_normalized_string(local_endpoint.address())));
+      tree.put("root.mac", config::loopback_gamestream ? "00:00:00:00:00:00" : platf::get_mac_address(net::addr_to_normalized_string(local_endpoint.address())));
     } else {
       tree.put("root.mac", "00:00:00:00:00:00");
     }
@@ -1304,11 +1468,13 @@ namespace nvhttp {
     const uint32_t codec_mode_flags = get_codec_mode_flags();
     tree.put("root.ServerCodecModeSupport", codec_mode_flags);
 
-    if (!config::nvhttp.external_ip.empty()) {
+    if (!config::loopback_gamestream && !config::nvhttp.external_ip.empty()) {
       tree.put("root.ExternalIP", config::nvhttp.external_ip);
     }
 
-    auto current_appid = proc::proc.running();
+    const auto current_appid = config::loopback_gamestream ?
+                                 (rtsp_stream::session_count() > 0 ? config::loopback_desktop_app_id : 0) :
+                                 proc::proc.running();
     tree.put("root.PairStatus", pair_status);
     tree.put("root.currentgame", current_appid);
     tree.put("root.state", current_appid > 0 ? "SUNSHINE_SERVER_BUSY" : "SUNSHINE_SERVER_FREE");
@@ -1342,8 +1508,6 @@ namespace nvhttp {
    */
   void applist(resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
-    proc::refresh(config::stream.file_apps);
-
     pt::ptree tree;
 
     auto g = util::fail_guard([&tree, &response]() {
@@ -1358,6 +1522,16 @@ namespace nvhttp {
 
     apps.put("<xmlattr>.status_code", 200);
 
+    if (config::loopback_gamestream) {
+      pt::ptree app;
+      app.put("IsHdrSupported", 0);
+      app.put("AppTitle", "Desktop");
+      app.put("ID", config::loopback_desktop_app_id);
+      apps.push_back(std::make_pair("App", std::move(app)));
+      return;
+    }
+
+    proc::refresh(config::stream.file_apps);
     for (auto &proc : proc::proc.get_apps()) {
       pt::ptree app;
 
@@ -1373,10 +1547,11 @@ namespace nvhttp {
    * @brief Launch the requested application for a GameStream session.
    *
    * @param host_audio Host audio.
+   * @param server The HTTPS server holding the verified loopback connection, if any.
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
    */
-  void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+  void launch(bool &host_audio, const https_server_t &server, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1411,9 +1586,16 @@ namespace nvhttp {
       return;
     }
 
-    auto appid = util::from_view(get_arg(args, "appid"));
+    const auto appid_arg = get_arg(args, "appid");
+    if (config::loopback_gamestream && appid_arg != "1"sv) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Loopback GameStream supports only the synthetic Desktop");
+      return;
+    }
+    auto appid = util::from_view(appid_arg);
 
-    auto current_appid = proc::proc.running();
+    auto current_appid = config::loopback_gamestream ? rtsp_stream::session_count() : proc::proc.running();
     if (current_appid > 0) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -1422,10 +1604,30 @@ namespace nvhttp {
       return;
     }
 
+    std::string loopback_cert;
+    if (config::loopback_gamestream) {
+      if (auto cert = server.loopback_peer_certificate(*request)) {
+        loopback_cert = crypto::pem(cert);
+      }
+      const auto key = get_arg(args, "rikey");
+      const bool valid_key = key.size() == 32 && std::ranges::all_of(key, [](char c) {
+                               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                             });
+      if (loopback_cert.empty() || !valid_key) {
+        tree.put("root.<xmlattr>.status_code", 400);
+        tree.put("root.<xmlattr>.status_message", "Invalid loopback launch credentials");
+        tree.put("root.gamesession", 0);
+        return;
+      }
+    }
+
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args);
+    if (config::loopback_gamestream) {
+      launch_session->client_cert = std::move(loopback_cert);
+    }
 
-    if (rtsp_stream::session_count() == 0) {
+    if (!config::loopback_gamestream && rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
       revert_display_configuration = true;
 
@@ -1448,7 +1650,7 @@ namespace nvhttp {
     }
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
-    if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
+    if (!launch_session->rtsp_cipher && (config::loopback_gamestream || encryption_mode == config::ENCRYPTION_MODE_MANDATORY)) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
 
       tree.put("root.<xmlattr>.status_code", 403);
@@ -1458,7 +1660,7 @@ namespace nvhttp {
       return;
     }
 
-    if (appid > 0) {
+    if (!config::loopback_gamestream && appid > 0) {
       auto err = proc::proc.execute((int) appid, launch_session);
       if (err) {
         tree.put("root.<xmlattr>.status_code", err);
@@ -1479,9 +1681,14 @@ namespace nvhttp {
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
+    if (const auto raised = rtsp_stream::launch_session_raise(launch_session); !raised && config::loopback_gamestream) {
+      tree.erase("root");
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "A Loopback GameStream launch is already pending");
+      return;
+    }
     tree.put("root.gamesession", 1);
-
-    rtsp_stream::launch_session_raise(launch_session);
 
     // Stream was started successfully, we will revert the config when the app or session terminates
     revert_display_configuration = false;
@@ -1510,7 +1717,7 @@ namespace nvhttp {
       response->close_connection_after_response = true;
     });
 
-    auto current_appid = proc::proc.running();
+    auto current_appid = config::loopback_gamestream ? 0 : proc::proc.running();
     if (current_appid == 0) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 503);
@@ -1560,7 +1767,7 @@ namespace nvhttp {
     }
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
-    if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
+    if (!launch_session->rtsp_cipher && (config::loopback_gamestream || encryption_mode == config::ENCRYPTION_MODE_MANDATORY)) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
 
       tree.put("root.<xmlattr>.status_code", 403);
@@ -1586,12 +1793,13 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Check whether cel.
+   * @brief Cancel the active GameStream session.
    *
+   * @param server The HTTPS server holding the verified loopback connection, if any.
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
    */
-  void cancel(resp_https_t response, req_https_t request) {
+  void cancel(const https_server_t &server, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1606,8 +1814,16 @@ namespace nvhttp {
     tree.put("root.cancel", 1);
     tree.put("root.<xmlattr>.status_code", 200);
 
+    if (config::loopback_gamestream) {
+      if (auto cert = server.loopback_peer_certificate(*request)) {
+        rtsp_stream::terminate_sessions_by_cert(crypto::pem(cert));
+      } else {
+        tree.put("root.cancel", 0);
+        tree.put("root.<xmlattr>.status_code", 403);
+      }
+      return;
+    }
     rtsp_stream::terminate_sessions();
-
     if (proc::proc.running() > 0) {
       proc::proc.terminate();
     }
@@ -1662,6 +1878,17 @@ namespace nvhttp {
     if (!clean_slate) {
       load_state();
     }
+    if (config::loopback_gamestream) {
+      if (http::unique_id.empty()) {
+        throw std::runtime_error("Invalid Loopback GameStream pairing state");
+      }
+      if (!fs::exists(config::nvhttp.file_state)) {
+        save_state();
+        if (!fs::exists(config::nvhttp.file_state)) {
+          throw std::runtime_error("Could not persist Loopback GameStream identity");
+        }
+      }
+    }
 
     auto pkey = file_handler::read_file(config::nvhttp.pkey.c_str());
     auto cert = file_handler::read_file(config::nvhttp.cert.c_str());
@@ -1676,13 +1903,7 @@ namespace nvhttp {
 
     // Verify certificates after establishing connection
     https_server.verify = [](SSL *ssl) {
-      crypto::x509_t x509 {
-#if OPENSSL_VERSION_MAJOR >= 3
-        SSL_get1_peer_certificate(ssl)
-#else
-        SSL_get_peer_certificate(ssl)
-#endif
-      };
+      auto x509 = https_server_t::peer_certificate(ssl);
       if (!x509) {
         BOOST_LOG(info) << "unknown -- denied"sv;
         return 0;
@@ -1714,8 +1935,10 @@ namespace nvhttp {
         return verified;
       }
 
-      last_verified_client_cert = pem;
-      last_verified_client_name = client_name;
+      if (!config::loopback_gamestream) {
+        last_verified_client_cert = pem;
+        last_verified_client_name = client_name;
+      }
       verified = 1;
 
       return verified;
@@ -1742,16 +1965,20 @@ namespace nvhttp {
       pair<SunshineHTTPS>(resp, req);
     };
     https_server.resource["^/applist$"]["GET"] = applist;
-    https_server.resource["^/appasset$"]["GET"] = appasset;
-    https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
-      launch(host_audio, resp, req);
+    if (!config::loopback_gamestream) {
+      https_server.resource["^/appasset$"]["GET"] = appasset;
+    }
+    https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
+      launch(host_audio, https_server, resp, req);
     };
     https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
       resume(host_audio, resp, req);
     };
-    https_server.resource["^/cancel$"]["GET"] = cancel;
+    https_server.resource["^/cancel$"]["GET"] = [&https_server](auto resp, auto req) {
+      cancel(https_server, resp, req);
+    };
 
-    https_server.config.reuse_address = true;
+    https_server.config.reuse_address = !config::loopback_gamestream;
     https_server.config.address = net::get_bind_address(address_family);
     https_server.config.port = port_https;
 
@@ -1761,9 +1988,44 @@ namespace nvhttp {
       pair<SimpleWeb::HTTP>(resp, req);
     };
 
-    http_server.config.reuse_address = true;
+    http_server.config.reuse_address = !config::loopback_gamestream;
     http_server.config.address = net::get_bind_address(address_family);
     http_server.config.port = port_http;
+
+    if (config::loopback_gamestream) {
+      // Use caller-owned contexts so start() binds without blocking, and both
+      // acceptors exist before starting either request loop.
+      https_server.io_service = std::make_shared<boost::asio::io_context>();
+      http_server.io_service = std::make_shared<boost::asio::io_context>();
+      https_server.start();
+      http_server.start();
+      const auto serve_loopback = [&](boost::asio::io_context &context) {
+        try {
+          context.run();
+        } catch (const std::exception &error) {
+          BOOST_LOG(error) << "Loopback GameStream HTTP handler failed: "sv << error.what();
+          lifetime::desired_exit_code.store(1);
+          shutdown_event->raise(true);
+        }
+      };
+      std::jthread ssl;
+      std::jthread tcp;
+      auto stop_contexts = util::fail_guard([&] {
+        shutdown_event->raise(true);
+        https_server.io_service->stop();
+        http_server.io_service->stop();
+      });
+      ssl = std::jthread {serve_loopback, std::ref(*https_server.io_service)};
+      tcp = std::jthread {serve_loopback, std::ref(*http_server.io_service)};
+      shutdown_event->view();
+      https_server.io_service->stop();
+      http_server.io_service->stop();
+      ssl.join();
+      tcp.join();
+      https_server.stop();
+      http_server.stop();
+      return;
+    }
 
     auto accept_and_run = [&](auto *web_server) {
       try {

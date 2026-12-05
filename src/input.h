@@ -54,6 +54,13 @@ namespace input {
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data);
 
   /**
+   * @brief Validate the framing of a decrypted GameStream input packet without injecting it.
+   * @param packet Raw game input packet.
+   * @return Whether the packet satisfies the framing and any known type-specific size constraints.
+   */
+  bool is_valid_packet(std::span<const std::uint8_t> packet);
+
+  /**
    * @brief Initialize global input resources and platform backends.
    *
    * @return Cleanup handle for initialized input resources, or null if none are required.

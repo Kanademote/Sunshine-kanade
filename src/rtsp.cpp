@@ -14,6 +14,7 @@ extern "C" {
 #include <array>
 #include <cctype>
 #include <format>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -27,6 +28,7 @@ extern "C" {
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
+#include "loopback_fixture.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "rtsp.h"
@@ -191,7 +193,7 @@ namespace rtsp_stream {
       auto payload_length = header->payload_length();
 
       // Check if we have enough space to read this message
-      if (socket->begin + sizeof(*header) + payload_length >= std::end(socket->msg_buf)) {
+      if (payload_length >= static_cast<std::size_t>(std::end(socket->msg_buf) - socket->begin) - sizeof(*header)) {
         BOOST_LOG(error) << "RTSP: handle_read_encrypted_header(): Exceeded maximum rtsp packet size: "sv << socket->msg_buf.size();
 
         respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
@@ -458,7 +460,10 @@ namespace rtsp_stream {
         return -1;
       }
 
-      acceptor.set_option(boost::asio::socket_base::reuse_address {true});
+      acceptor.set_option(boost::asio::socket_base::reuse_address {!config::loopback_gamestream}, ec);
+      if (ec) {
+        return -1;
+      }
 
       auto bind_addr_str = net::get_bind_address(af);
       const auto bind_addr = boost::asio::ip::make_address(bind_addr_str, ec);
@@ -522,7 +527,7 @@ namespace rtsp_stream {
 
       auto socket = std::move(next_socket);
 
-      auto launch_session {launch_event.view(0s)};
+      auto launch_session = config::loopback_gamestream ? current_loopback_launch() : launch_event.view(0s);
       if (launch_session) {
         // Associate the current RTSP session with this socket and start reading
         socket->session = launch_session;
@@ -560,11 +565,27 @@ namespace rtsp_stream {
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
      * @param launch_session Streaming session information.
+     * @return Whether the pending launch was accepted.
      */
-    void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      if (config::loopback_gamestream) {
+        std::lock_guard gate {loopback_session_gate};
+        if (session_count() != 0) {
+          return false;
+        }
+        std::lock_guard pending_lock {loopback_pending_mutex};
+        const auto now = std::chrono::steady_clock::now();
+        if (loopback_pending && now < loopback_pending_deadline) {
+          return false;
+        }
+        loopback_pending = std::move(launch_session);
+        loopback_pending_deadline = now + config::stream.ping_timeout;
+        return true;
+      }
+
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
-        return;
+        return false;
       }
 
       // Raise the new launch session to prepare for the RTSP handshake
@@ -580,6 +601,7 @@ namespace rtsp_stream {
           }
         }
       });
+      return true;
     }
 
     /**
@@ -587,6 +609,14 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      if (config::loopback_gamestream) {
+        std::lock_guard lock {loopback_pending_mutex};
+        if (loopback_pending && loopback_pending->id == launch_session_id) {
+          loopback_pending.reset();
+        }
+        return;
+      }
+
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -609,7 +639,39 @@ namespace rtsp_stream {
       return (int) _session_slots->size();
     }
 
-    safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
+    /**
+     * @brief Return the pending synthetic launch only before its deadline.
+     * @return An owning reference to the pending launch, or empty after invalidation.
+     */
+    std::shared_ptr<launch_session_t> current_loopback_launch() {
+      std::lock_guard lock {loopback_pending_mutex};
+      if (std::chrono::steady_clock::now() >= loopback_pending_deadline) {
+        loopback_pending.reset();
+      }
+      return loopback_pending;
+    }
+
+    /**
+     * @brief Cancel pending and active synthetic sessions as one operation.
+     * @param cert If nonempty, limit cancellation to its paired certificate owner.
+     */
+    void cancel_loopback_launch(std::string_view cert = {}) {
+      std::lock_guard gate {loopback_session_gate};
+      {
+        std::lock_guard lock {loopback_pending_mutex};
+        if (loopback_pending && (cert.empty() || loopback_pending->client_cert == cert)) {
+          loopback_pending.reset();
+        }
+      }
+      if (cert.empty()) {
+        clear();
+      } else {
+        clear_by_cert(cert);
+      }
+    }
+
+    std::mutex loopback_session_gate;  ///< Serializes synthetic launch acceptance, ANNOUNCE, and cancellation.
+    safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Native launch event.
 
     /**
      * @brief Clear launch sessions.
@@ -691,7 +753,11 @@ namespace rtsp_stream {
     void stop() {
       acceptor.close();
       io_context.stop();
-      clear();
+      if (!config::loopback_gamestream) {
+        clear();
+      }
+      // In the synthetic role, the RTSP handler owns final cleanup so it
+      // cannot race with the registration of a starting ANNOUNCE session.
     }
 
   private:
@@ -703,6 +769,10 @@ namespace rtsp_stream {
     tcp::acceptor acceptor {io_context};
     boost::asio::steady_timer raised_timer {io_context};
 
+    std::mutex loopback_pending_mutex;
+    std::shared_ptr<launch_session_t> loopback_pending;
+    std::chrono::steady_clock::time_point loopback_pending_deadline {};
+
     std::shared_ptr<socket_t> next_socket;
   };
 
@@ -710,9 +780,11 @@ namespace rtsp_stream {
 
   /**
    * @brief Queue a launch session until the RTSP client connects.
+   * @param launch_session Session state prepared by the GameStream launch handler.
+   * @return Whether the pending launch was accepted.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    server.session_raise(std::move(launch_session));
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(std::move(launch_session));
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
@@ -727,6 +799,10 @@ namespace rtsp_stream {
   }
 
   void terminate_sessions() {
+    if (config::loopback_gamestream) {
+      server.cancel_loopback_launch();
+      return;
+    }
     server.clear(true);
     input::terminate_gamepads();
   }
@@ -735,6 +811,12 @@ namespace rtsp_stream {
    * @brief Terminate active sessions associated with a client certificate.
    */
   void terminate_sessions_by_cert(std::string_view cert) {
+    if (config::loopback_gamestream) {
+      if (!cert.empty()) {
+        server.cancel_loopback_launch(cert);
+      }
+      return;
+    }
     server.clear_by_cert(cert);
     input::terminate_gamepads(cert);
   }
@@ -894,7 +976,7 @@ namespace rtsp_stream {
     std::stringstream ss;
 
     // Tell the client about our supported features
-    ss << "a=x-ss-general.featureFlags:" << (uint32_t) platf::get_capabilities() << std::endl;
+    ss << "a=x-ss-general.featureFlags:" << (config::loopback_gamestream ? 0u : static_cast<std::uint32_t>(platf::get_capabilities())) << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
@@ -916,19 +998,22 @@ namespace rtsp_stream {
     ss << "a=x-ss-general.encryptionSupported:" << encryption_flags_supported << std::endl;
     ss << "a=x-ss-general.encryptionRequested:" << encryption_flags_requested << std::endl;
 
-    if (video::last_encoder_probe_supported_ref_frames_invalidation) {
+    if (!config::loopback_gamestream && video::last_encoder_probe_supported_ref_frames_invalidation) {
       ss << "a=x-nv-video[0].refPicInvalidation:1"sv << std::endl;
     }
 
     ss << describe_video_codecs(nvhttp::get_codec_mode_flags());
 
-    if (!session.surround_params.empty()) {
+    if (!config::loopback_gamestream && !session.surround_params.empty()) {
       // If we have our own surround parameters, advertise them twice first
       ss << "a=fmtp:97 surround-params="sv << session.surround_params << std::endl;
       ss << "a=fmtp:97 surround-params="sv << session.surround_params << std::endl;
     }
 
     for (int x = 0; x < audio::MAX_STREAM_CONFIG; ++x) {
+      if (config::loopback_gamestream && x != audio::STEREO) {
+        continue;
+      }
       auto &stream_config = audio::stream_configs[x];
       std::array<std::uint8_t, platf::speaker::MAX_SPEAKERS> mapping;
 
@@ -1075,10 +1160,13 @@ namespace rtsp_stream {
       } else if (type == "a=") {
         auto pos = line.find(':');
 
+        if (pos == std::string_view::npos || pos <= 2) {
+          continue;
+        }
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
 
-        if (val[val.size() - 1] == ' ') {
+        if (!val.empty() && val.back() == ' ') {
           val = val.substr(0, val.size() - 1);
         }
         args.try_emplace(name, val);
@@ -1285,6 +1373,31 @@ namespace rtsp_stream {
       return;
     }
 
+    std::unique_lock<std::mutex> loopback_gate;
+    if (config::loopback_gamestream) {
+      if (config.packetsize < config::PACKETSIZE_MIN || config.packetsize > config::PACKETSIZE_MAX || config.minRequiredFecPackets < 0 || config.minRequiredFecPackets > 255) {
+        respond(sock, session, &option, 400, "Invalid synthetic packet or FEC size", req->sequenceNumber, {});
+        return;
+      }
+      if (!(config.mlFeatureFlags & ML_FF_SESSION_ID_V1) || config.controlProtocolType != 13) {
+        respond(sock, session, &option, 403, "Loopback requires session ID and encrypted control", req->sequenceNumber, {});
+        return;
+      }
+      if (!loopback_fixture::available()) {
+        respond(sock, session, &option, 503, "Synthetic fixture encoders unavailable", req->sequenceNumber, {});
+        return;
+      }
+      if (!loopback_fixture::supports(config.monitor, config.audio)) {
+        respond(sock, session, &option, 400, "Unsupported synthetic fixture media settings", req->sequenceNumber, {});
+        return;
+      }
+      loopback_gate = std::unique_lock {rtsp_server->loopback_session_gate};
+      if (rtsp_server->current_loopback_launch().get() != &session || rtsp_server->session_count() != 0) {
+        respond(sock, session, &option, 409, "No pending synthetic launch", req->sequenceNumber, {});
+        return;
+      }
+    }
+
     auto stream_session = stream::session::alloc(config, session);
     rtsp_server->insert(stream_session);
 
@@ -1319,7 +1432,7 @@ namespace rtsp_stream {
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }
 
-  void start() {
+  void start(std::promise<bool> *listener_ready) {
     platf::set_thread_name("rtsp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
 
@@ -1333,8 +1446,15 @@ namespace rtsp_stream {
     if (server.bind(net::af_from_enum_string(config::sunshine.address_family), net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec)) {
       BOOST_LOG(fatal) << "Couldn't bind RTSP server to port ["sv << net::map_port(rtsp_stream::RTSP_SETUP_PORT) << "], " << ec.message();
       shutdown_event->raise(true);
+      if (listener_ready) {
+        listener_ready->set_value(false);
+      }
 
       return;
+    }
+
+    if (listener_ready) {
+      listener_ready->set_value(true);
     }
 
     std::jthread rtsp_thread {[&shutdown_event] {

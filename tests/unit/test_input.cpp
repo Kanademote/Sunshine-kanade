@@ -36,6 +36,21 @@ extern "C" {
   #include "src/platform/linux/wayland.h"
 #endif
 
+/** @brief The non-injecting capture path counts structurally valid input packets. */
+TEST(InputPacketValidationTest, ValidatesFramingWithoutCreatingInputDevices) {
+  NV_KEYBOARD_PACKET key {};
+  key.header.magic = util::endian::little(KEY_DOWN_EVENT_MAGIC);
+  key.header.size = util::endian::big<std::uint32_t>(sizeof(key) - sizeof(key.header.size));
+  std::array<std::uint8_t, sizeof(key)> bytes {};
+  std::memcpy(bytes.data(), &key, bytes.size());
+  EXPECT_TRUE(input::is_valid_packet(bytes));
+  EXPECT_FALSE(input::is_valid_packet({}));
+  EXPECT_FALSE(input::is_valid_packet(std::span {bytes}.first(sizeof(NV_INPUT_HEADER))));
+  key.header.size = util::endian::big<std::uint32_t>(sizeof(key));
+  std::memcpy(bytes.data(), &key, bytes.size());
+  EXPECT_FALSE(input::is_valid_packet(bytes));
+}
+
 namespace {
   /**
    * @brief Protocol metadata for a fixed-size input packet.

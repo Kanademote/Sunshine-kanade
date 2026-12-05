@@ -13,6 +13,7 @@
 // standard includes
 #include <array>
 #include <format>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,6 +60,32 @@ TEST(RtspHeaderTest, ConstAccessorsPreserveTheSerializedHeader) {
       EXPECT_EQ(header.typeAndLength, util::endian::big(length | flags));
     }
   }
+}
+
+/** @brief A pending synthetic launch cannot be replaced or cancelled by another paired certificate. */
+TEST(RtspLoopbackTest, PendingLeaseIsSingleAndCertificateOwned) {
+  const bool native_role = config::loopback_gamestream;
+  config::loopback_gamestream = true;
+  const auto restore_role = util::fail_guard([native_role] {
+    rtsp_stream::terminate_sessions();
+    config::loopback_gamestream = native_role;
+  });
+  auto first = std::make_shared<rtsp_stream::launch_session_t>();
+  auto second = std::make_shared<rtsp_stream::launch_session_t>();
+  first->id = 100;
+  first->client_cert = "first-paired-client";
+  second->id = 101;
+  second->client_cert = "second-paired-client";
+  ASSERT_TRUE(rtsp_stream::launch_session_raise(first));
+  EXPECT_FALSE(rtsp_stream::launch_session_raise(second));
+  rtsp_stream::launch_session_clear(second->id);
+  rtsp_stream::terminate_sessions_by_cert(second->client_cert);
+  rtsp_stream::terminate_sessions_by_cert({});
+  EXPECT_FALSE(rtsp_stream::launch_session_raise(second));
+  rtsp_stream::terminate_sessions_by_cert(first->client_cert);
+  EXPECT_TRUE(rtsp_stream::launch_session_raise(second));
+  rtsp_stream::launch_session_clear(second->id);
+  EXPECT_TRUE(rtsp_stream::launch_session_raise(first));
 }
 
 namespace rtsp_stream {

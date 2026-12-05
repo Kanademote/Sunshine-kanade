@@ -66,6 +66,10 @@ namespace http {
     if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
       return -1;
     }
+    if (config::loopback_gamestream) {
+      return 0;  // This role has no Web UI or Web UI credentials.
+    }
+
     if (!user_creds_exist(config::sunshine.credentials_file)) {
       BOOST_LOG(info) << "Open the Web UI to set your new username and password and getting started";
     } else if (reload_user_creds(config::sunshine.credentials_file)) {
