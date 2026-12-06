@@ -44,6 +44,18 @@ On the controller, verify that the session window belongs to the new RustDesk pa
 | Input and audio | Report separately. For input, use the player to change a harmless visible control on the remote desktop (not the RustDesk window or SSH). For audio, play a short known signal remotely and verify reception from the Moonlight audio output. Audio-device initialization or a locally generated tone is not that proof. |
 | Disconnect | End the RustDesk session and confirm the test capture and receiver exit and the loopback listeners disappear. Confirm the original RustDesk service remains available. |
 
+### Passed: changing remote video over an authenticated relay (2026-12-06)
+
+Windows x64 on both ends: RustDesk `104057a`, Sunshine `9c093a9` ([CI package](https://github.com/Kanademote/Sunshine-kanade/actions/runs/47617456840)), and official Moonlight VPlus 6.5.11 in windowed mode. The test used the original cloud ID. The server recorded a secure relay at 14:41:50 (UTC+8). The cloud Sunshine process (PID 15888) matched the tested SHA-256 `0E1E9D5EBC34201AE28B3300B6652C4B238DE69E7D98495911A1B1A44051ADDB`. The local ingest process (PID 50984) owned all three expected IPv4 loopback TCP listeners. Moonlight ran as PID 51360; all observations below are from its GameStream playback window, not its launcher or a RustDesk window.
+
+| Remote change via independent SSH | Observed in the same Moonlight window (UTC+8) |
+| --- | --- |
+| Initial cloud page | 14:42:40 — READY |
+| 14:43:04 — ALPHA-7462 | 14:43:23 — ALPHA-7462 |
+| 14:43:50 — BRAVO-3198 | 14:44:11 — BRAVO-3198 |
+
+Observation times are screenshot times, **not latency measurements**. This passes the changing H.264 desktop video test, not an FPS target, audio, input, or exhaustive auditing of all UDP destinations. On disconnect the local receiver and player exited, the three local listeners disappeared, the remote QA producer and test server exited, and the original RustDesk and SSH services were running. No passwords or firewall rules were changed.
+
 ### Hardware trial: Windows x64, RustDesk `104057a`, Sunshine `7429261`
 
 The same RustDesk CI package (91 files matched by SHA-256) was staged on both PCs. The interactive test server retained the cloud PC’s original ID. After login, the controller received the capture capability and primary display index 0; its ingest child listened on `127.0.0.1` ports 48995, 49000, and 49021. The cloud capture child then exited with code 1 and RustDesk reported `early eof`. Reconnection replaced the ingest PID, so the verified launcher could not open the previous PID. **No Moonlight playback or remote marker change was observed.** The original cloud service and SSH were verified running after the trial, with no remaining test processes or local listeners.
