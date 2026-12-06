@@ -5,6 +5,7 @@
 // standard includes
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <thread>
 #include <utility>
 
@@ -228,6 +229,13 @@ namespace platf::dxgi {
   }
 
   capture_e display_base_t::capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
+    // Encoder probing uses dummy images, not this capture loop. Report only its terminal path.
+    auto terminal = [](const char *stage, capture_e observed, capture_e result) {
+      if (remote_capture::desktop_guard_active()) {
+        std::fprintf(stderr, "RDM_DXGI_CAPTURE stage=%s status=%d\n", stage, static_cast<int>(observed));
+      }
+      return result;
+    };
     auto adjust_client_frame_rate = [&]() -> DXGI_RATIONAL {
       // Use exactly the requested rate if the client sent an X100 value
       if (client_frame_rate_strict.Numerator > 0) {
@@ -272,10 +280,10 @@ namespace platf::dxgi {
       // display or GPU changes. We should reinit to examine the updated state of
       // the display subsystem. It is recommended to call this once per frame.
       if (remote_capture::desktop_guard_active() && !remote_capture::capture_context_valid()) {
-        return capture_e::capture_error;
+        return terminal("context_pre", capture_e::capture_error, capture_e::capture_error);
       }
       if (!factory->IsCurrent()) {
-        return remote_capture::desktop_guard_active() ? capture_e::capture_error : platf::capture_e::reinit;
+        return remote_capture::desktop_guard_active() ? terminal("factory_stale", capture_e::reinit, capture_e::capture_error) : platf::capture_e::reinit;
       }
 
       platf::capture_e status = capture_e::ok;
@@ -347,8 +355,11 @@ namespace platf::dxgi {
       }
 
       if (remote_capture::desktop_guard_active()) {
-        if (status == capture_e::reinit || !remote_capture::capture_context_valid()) {
-          return capture_e::capture_error;  // A new duplication session requires a new authorized child.
+        if (status == capture_e::reinit) {
+          return terminal("snapshot", status, capture_e::capture_error);  // A new duplication session requires a new authorized child.
+        }
+        if (!remote_capture::capture_context_valid()) {
+          return terminal("context_post", status, capture_e::capture_error);
         }
         // A pointer-only DDA update before the first desktop image can contain a dummy texture.
         if (status == capture_e::ok && capture_format == DXGI_FORMAT_UNKNOWN) {
@@ -360,25 +371,25 @@ namespace platf::dxgi {
         case platf::capture_e::reinit:
         case platf::capture_e::capture_error:
         case platf::capture_e::interrupted:
-          return status;
+          return terminal("snapshot", status, status);
         case platf::capture_e::timeout:
           if (!push_captured_image_cb(std::move(img_out), false)) {
-            return capture_e::ok;
+            return terminal("callback_stop", status, capture_e::ok);
           }
           break;
         case platf::capture_e::ok:
           if (!push_captured_image_cb(std::move(img_out), true)) {
-            return capture_e::ok;
+            return terminal("callback_stop", status, capture_e::ok);
           }
           break;
         default:
           BOOST_LOG(error) << "Unrecognized capture status ["sv << std::to_underlying(status) << ']';
-          return status;
+          return terminal("snapshot", status, status);
       }
 
       status = release_snapshot();
       if (status != platf::capture_e::ok) {
-        return remote_capture::desktop_guard_active() ? capture_e::capture_error : status;
+        return remote_capture::desktop_guard_active() ? terminal("release", status, capture_e::capture_error) : status;
       }
     }
 

@@ -54,6 +54,8 @@ In the authenticated relay trial the capture child exited naturally with code 15
 
 A separate reader on the cloud PC then drained the same producer directly, discarding each payload. It received 37 complete H.264 access units, including 2 keyframes; the first complete unit arrived 4.036 s after probe startup and the final record's producer timestamp was 2593 ms. The pipe then closed with the same exit code 15, **before** the planned 20 s interval. The private relay transport and Moonlight were not in this data path. An ordinary RustDesk desktop connection was active to operate the test, so the result does not rule out contention from another capture application. These counts are not evidence of Moonlight playback.
 
+The same binary and reader on the controller produced 611 complete units (11 keyframes), reaching the 20 s limit and stopping only because the test ended. Repeating the cloud test after disconnecting the ordinary RustDesk controller still ended naturally with code 15: 9 complete units, 1 keyframe, first unit at 3.839 s, last producer timestamp 862 ms. The original RustDesk and SSH services were running. The observed failure therefore does not require this controller's native video subscription.
+
 ### Two startup failures that can look like an empty stream
 
 - **Producer:** With the Windows x64 CI package, a pipe that closed before its first `RDM1` header was reproducible by changing only the child working directory from an ordinary drive path to its `\\?\` spelling. Changing only the executable path did not cause that result. A 16-byte header from a standalone capture distinguishes an early startup failure from a downstream playback problem; it does not prove that a frame reached the player.
