@@ -1,0 +1,25 @@
+---
+name: Sunshine Windows x64 Installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sunshine-installer-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    name: Build Kanademote Sunshine MSI (Windows x64)
+    uses: Kanademote/Sunshine-kanade/.github/workflows/ci-windows.yml@feat/loopback-gamestream
+    with:
+      source_ref: refs/heads/feat/loopback-gamestream
+      loopback_x64: true
+      upload_installer: true
+      installer_only: true
+      publish_release: 'false'
+      release_commit: ''
+      release_version: '0.0.0'
