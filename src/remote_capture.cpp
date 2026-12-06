@@ -46,6 +46,22 @@ namespace remote_capture {
     constexpr std::uint32_t max_fps = 60;
     constexpr std::uint32_t min_bitrate = 1000;
     constexpr std::uint32_t max_bitrate = 40000;
+
+    /** @brief Capture child failure codes for the parent; no frame or desktop data leaves via diagnostics. */
+    enum capture_exit_e : int {
+      com_failed = 10,
+      dxgi_failed = 11,
+      context_revoked = 12,
+      encoder_probe_failed = 13,
+      h264_unavailable = 14,
+      worker_stopped = 15,
+      idr_timeout = 16,
+      invalid_packet = 17,
+      invalid_record = 18,
+      first_pipe_write_failed = 19,
+      timestamp_exhausted = 20,
+    };
+
     std::atomic_bool active {false};
     std::atomic_bool revoked {false};
     std::string authorized_display;  ///< Written once before publishing active.
@@ -294,14 +310,29 @@ namespace remote_capture {
     config::video.minimum_fps_target = (std::max) (1.0, fps / 2.0);
     active.store(true, std::memory_order_release);
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-      return 1;
+      return com_failed;
     }
     auto uninit = util::fail_guard([] {
       CoUninitialize();
     });
-    if (platf::dxgi::init() || !capture_context_valid() || video::probe_encoders() || !video::probed_codec_modes().h264 || !capture_context_valid()) {
+    auto probe_failure = [](capture_exit_e reason) {
       diagnostic("H.264 capture probe failed");
-      return 1;
+      return reason;
+    };
+    if (platf::dxgi::init()) {
+      return probe_failure(dxgi_failed);
+    }
+    if (!capture_context_valid()) {
+      return probe_failure(context_revoked);
+    }
+    if (video::probe_encoders()) {
+      return probe_failure(encoder_probe_failed);
+    }
+    if (!video::probed_codec_modes().h264) {
+      return probe_failure(h264_unavailable);
+    }
+    if (!capture_context_valid()) {
+      return probe_failure(context_revoked);
     }
 
     video::config_t config {static_cast<int>(width), static_cast<int>(height), static_cast<int>(fps), static_cast<int>(fps * 100), static_cast<int>(bitrate), 1, 0, 0, video::format_h264, 0, 0, 0};
@@ -329,11 +360,14 @@ namespace remote_capture {
     auto last_key = start;
     bool started = false;
     parameter_sets_t sets;
-    while (!done.load() && !shutdown->peek() && capture_context_valid()) {
+    while (!done.load() && !shutdown->peek()) {
+      if (!capture_context_valid()) {
+        return context_revoked;
+      }
       const auto now = std::chrono::steady_clock::now();
       if (now - last_key > std::chrono::seconds(10)) {
         diagnostic("encoder stopped producing restartable IDRs");
-        break;
+        return idr_timeout;
       }
       if (now >= next_idr) {
         idr->raise(true);
@@ -345,7 +379,7 @@ namespace remote_capture {
         continue;
       }
       if (!packet->data() || !packet->data_size() || packet->data_size() > max_access_unit_size) {
-        break;
+        return invalid_packet;
       }
       const bool key = packet->is_idr();
       if (!started && !key) {
@@ -359,21 +393,27 @@ namespace remote_capture {
       }
       const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
       if (ms > UINT32_MAX) {
-        break;
+        return timestamp_exhausted;
       }
       auto record = make_rdm1_record(au, key, static_cast<std::uint32_t>(ms));
-      if (record.empty() || done.load() || !capture_context_valid()) {
-        break;
+      if (record.empty()) {
+        return invalid_record;
+      }
+      if (done.load()) {
+        return worker_stopped;
+      }
+      if (!capture_context_valid()) {
+        return context_revoked;
       }
       if (!write_all(output.get(), record)) {
-        return started ? 0 : 1;
+        return started ? 0 : first_pipe_write_failed;
       }
       if (key) {
         last_key = now;
         started = true;
       }
     }
-    return 1;
+    return worker_stopped;
   }
 }  // namespace remote_capture
 #endif

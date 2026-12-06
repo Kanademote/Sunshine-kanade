@@ -44,4 +44,13 @@ On the controller, verify that the session window belongs to the new RustDesk pa
 | Input and audio | Report separately. For input, use the player to change a harmless visible control on the remote desktop (not the RustDesk window or SSH). For audio, play a short known signal remotely and verify reception from the Moonlight audio output. Audio-device initialization or a locally generated tone is not that proof. |
 | Disconnect | End the RustDesk session and confirm the test capture and receiver exit and the loopback listeners disappear. Confirm the original RustDesk service remains available. |
 
+### Hardware trial: Windows x64, RustDesk `104057a`, Sunshine `7429261`
+
+The same RustDesk CI package (91 files matched by SHA-256) was staged on both PCs. The interactive test server retained the cloud PC’s original ID. After login, the controller received the capture capability and primary display index 0; its ingest child listened on `127.0.0.1` ports 48995, 49000, and 49021. The cloud capture child then exited with code 1 and RustDesk reported `early eof`. Reconnection replaced the ingest PID, so the verified launcher could not open the previous PID. **No Moonlight playback or remote marker change was observed.** The original cloud service and SSH were verified running after the trial, with no remaining test processes or local listeners.
+
+### Two startup failures that can look like an empty stream
+
+- **Producer:** With the Windows x64 CI package, a pipe that closed before its first `RDM1` header was reproducible by changing only the child working directory from an ordinary drive path to its `\\?\` spelling. Changing only the executable path did not cause that result. A 16-byte header from a standalone capture distinguishes an early startup failure from a downstream playback problem; it does not prove that a frame reached the player.
+- **Receiver:** If the paired state directory exists but the local receiver exits with code 2 before it listens, compare the spelling of the state argument. The same package opened three IPv4 loopback TCP listeners with the ordinary drive path and reported a canonical-path error with its extended-length spelling. Changing only the receiver working directory did not reproduce this failure. Keep the original state and pairing keys; do not create a fresh fixture to hide the error.
+
 If the picture freezes, record the last visible marker and the time of the next remote change. Compare producer, relay, receiver and decoder observations before assigning a cause. Keep failed checks as failures rather than substituting the synthetic feed or native RustDesk rendering. Record any skipped checks explicitly; keep PINs, passwords, pairing keys and unrelated screen content out of the report.
