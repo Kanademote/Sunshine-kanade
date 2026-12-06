@@ -9,6 +9,18 @@ on:
         description: Build only the x64 loopback development artifact with compiler caching
         type: boolean
         default: false
+      upload_installer:
+        description: Validate and upload a separate Windows x64 MSI artifact
+        type: boolean
+        default: false
+      installer_only:
+        description: Run the Windows build and tests but omit ZIP and other artifacts
+        type: boolean
+        default: false
+      source_ref:
+        description: Explicit source ref when called from a different branch
+        type: string
+        default: ''
       # Azure Artifact Signing account name
       azure_signing_account:
         required: false
@@ -66,8 +78,10 @@ jobs:
             inputs.loopback_x64 && ' ' || ',{"name":"Windows-ARM64","os":"windows-11-arm","arch":"aarch64","msystem":"clangarm64","toolchain":"clang-aarch64"}')) }}
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.source_ref }}
           submodules: recursive
 
       - name: Setup Dependencies Windows
@@ -204,7 +218,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: .ccache
-          key: loopback-ucrt64-v1-${{ hashFiles('cmake/**', 'CMakeLists.txt', '.gitmodules') }}-${{ github.sha }}
+          key: loopback-ucrt64-v1-${{ hashFiles('cmake/**', 'CMakeLists.txt', '.gitmodules') }}-${{ steps.checkout.outputs.commit }}
           restore-keys: |
             loopback-ucrt64-v1-${{ hashFiles('cmake/**', 'CMakeLists.txt', '.gitmodules') }}-
 
@@ -214,10 +228,18 @@ jobs:
           # MSYSTEM is a built-in environment variable of MSYS2.
           # Do not use this environment variable name.
           MATRIX_MSYSTEM: ${{ matrix.msystem }}
-          BRANCH: ${{ github.head_ref || github.ref_name }}
+          BRANCH: ${{ inputs.source_ref || github.head_ref || github.ref_name }}
+          SOURCE_REF: ${{ inputs.source_ref }}
           BUILD_VERSION: ${{ inputs.release_version }}
           COMMIT: ${{ inputs.release_commit }}
         run: |
+          if [[ -n "$SOURCE_REF" ]]; then
+            export BRANCH="${SOURCE_REF#refs/heads/}"
+            COMMIT=$(git rev-parse HEAD) || exit 1
+            export COMMIT
+            echo "Building $SOURCE_REF at $COMMIT"
+          fi
+
           # setup NodeJS PATH
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
           export PATH="$PATH:$NODEJS_PATH"
@@ -329,6 +351,7 @@ jobs:
         shell: msys2 {0}
         env:
           SIGNED_EXECUTABLES: ${{ steps.sign-executables.outcome == 'success' }}
+          INSTALLER_ONLY: ${{ inputs.installer_only }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -341,7 +364,9 @@ jobs:
           fi
 
           cpack -G WIX "${cpack_args[@]}"
-          cpack -G ZIP "${cpack_args[@]}"
+          if [[ "$INSTALLER_ONLY" != true ]]; then
+            cpack -G ZIP "${cpack_args[@]}"
+          fi
 
           if [[ "$SIGNED_EXECUTABLES" == true ]]; then
             # Restore the original binaries for tests and the debug archive.
@@ -351,10 +376,12 @@ jobs:
 
           # move
           mv ./cpack_artifacts/Sunshine.msi ../artifacts/Sunshine-${{ matrix.name }}-installer.msi
-          mv ./cpack_artifacts/Sunshine.zip ../artifacts/Sunshine-${{ matrix.name }}-lite.zip
+          if [[ "$INSTALLER_ONLY" != true ]]; then
+            mv ./cpack_artifacts/Sunshine.zip ../artifacts/Sunshine-${{ matrix.name }}-lite.zip
+          fi
 
       - name: Smoke test packaged loopback host (no capture or pairing)
-        if: inputs.loopback_x64
+        if: inputs.loopback_x64 && !inputs.installer_only
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -455,7 +482,7 @@ jobs:
 
       - name: Upload system tray screenshots
         if: >-
-          always() &&
+          always() && !inputs.installer_only &&
           (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -467,7 +494,7 @@ jobs:
         id: test_report
         # any except canceled or skipped
         if: >-
-          always() &&
+          always() && !inputs.installer_only &&
           (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
         shell: msys2 {0}
         working-directory: build
@@ -494,8 +521,114 @@ jobs:
             build/tests/test_results.xml
           if-no-files-found: error
 
+      - name: Verify Windows x64 MSI without installing it
+        if: inputs.upload_installer && matrix.arch == 'x86_64'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Get-Item -LiteralPath 'artifacts/Sunshine-Windows-AMD64-installer.msi'
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+
+          function Invoke-MsiMember($Object, [string]$Name, [string]$Kind, [object[]]$Parameters) {
+            $Object.GetType().InvokeMember($Name, $Kind, $null, $Object, $Parameters)
+          }
+
+          function Get-MsiRows($Database, [string]$Sql, [int]$Columns) {
+            $view = Invoke-MsiMember $Database OpenView InvokeMethod @($Sql)
+            try {
+              $null = Invoke-MsiMember $view Execute InvokeMethod
+              while ($record = Invoke-MsiMember $view Fetch InvokeMethod) {
+                # Return the columns as a single row, even when a value is empty.
+                ,@(for ($index = 1; $index -le $Columns; ++$index) {
+                  Invoke-MsiMember $record StringData GetProperty @($index)
+                })
+              }
+            } finally {
+              $null = Invoke-MsiMember $view Close InvokeMethod
+            }
+          }
+
+          # Mode 0 = msiOpenDatabaseModeReadOnly. No install, extraction or custom actions.
+          $db = Invoke-MsiMember $installer OpenDatabase InvokeMethod @($msi.FullName, 0)
+          $summary = Invoke-MsiMember $db SummaryInformation GetProperty @(0)
+          $template = Invoke-MsiMember $summary Property GetProperty @(7)
+          if ($template -notmatch '^x64(?:;|$)') { throw "Expected x64 MSI; Template='$template'" }
+
+          $directories = @{}
+          foreach ($row in (Get-MsiRows $db 'SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`' 3)) {
+            $directories[$row[0]] = $row
+          }
+          $components = @{}
+          foreach ($row in (Get-MsiRows $db 'SELECT `Component`, `Directory_` FROM `Component`' 2)) {
+            $components[$row[0]] = $row[1]
+          }
+          $expected = @{
+            'sunshine.exe' = '/sunshine.exe'
+            'sunshinesvc.exe' = '/tools/sunshinesvc.exe'
+            'sunshine-setup.ps1' = '/scripts/sunshine-setup.ps1'
+            'install-service.bat' = '/scripts/install-service.bat'
+            'uninstall-service.bat' = '/scripts/uninstall-service.bat'
+          }
+          $matched = @{}
+          foreach ($row in (Get-MsiRows $db 'SELECT `FileName`, `Component_`, `FileSize` FROM `File`' 3)) {
+            $name = ($row[0] -split '\|')[-1]
+            if (!$expected.ContainsKey($name)) { continue }
+            $path = '/' + $name
+            $dir = $components[$row[1]]
+            for ($depth = 0; $dir -and $dir -ne 'INSTALL_ROOT' -and $depth -lt 32; ++$depth) {
+              $entry = $directories[$dir]
+              if (!$entry) { break }
+              $part = (($entry[2] -split ':', 2)[0] -split '\|')[-1]
+              if ($part -ne '.') { $path = '/' + $part + $path }
+              $dir = $entry[1]
+            }
+            if ($dir -ne 'INSTALL_ROOT' -or $expected[$name] -ne $path -or [int64]$row[2] -le 0 -or $matched.ContainsKey($name)) {
+              throw "Unexpected, empty or duplicate MSI file: $path"
+            }
+            $matched[$name] = $true
+          }
+          foreach ($name in $expected.Keys) {
+            if (!$matched.ContainsKey($name)) { throw "Missing MSI file: $($expected[$name])" }
+          }
+
+          $actions = @{}
+          foreach ($row in (Get-MsiRows $db 'SELECT `Action`, `Source`, `Target` FROM `CustomAction`' 3)) {
+            $actions[$row[0]] = $row
+          }
+          $sequence = @{}
+          foreach ($row in (Get-MsiRows $db 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`' 3)) {
+            $sequence[$row[0]] = $row
+          }
+          foreach ($mode in 'Install', 'Uninstall') {
+            foreach ($suffix in '', 'Silent') {
+              $id = "CA_Sunshine$mode$suffix"
+              $action = $actions[$id]
+              $scheduled = $sequence[$id]
+              if (!$action -or $action[1] -ne 'INSTALL_ROOT' -or $action[2] -notmatch "sunshine-setup\.ps1.*-Action $mode\b" -or !$scheduled) {
+                throw "Missing or incorrect MSI setup action: $id"
+              }
+              $condition = if ($mode -eq 'Install') { 'NOT Installed' } else { 'REMOVE="ALL"' }
+              $ui = if ($suffix) { 'UILevel <= 3' } else { 'UILevel > 3' }
+              $number = [int]$scheduled[2]
+              if ($scheduled[1] -ne "$condition AND $ui" -or $number -le 0 -or
+                  ($mode -eq 'Install' -and $number -le [int]$sequence['InstallFiles'][2]) -or
+                  ($mode -eq 'Uninstall' -and $number -ge [int]$sequence['RemoveFiles'][2])) {
+                throw "Incorrect MSI setup sequencing: $id"
+              }
+            }
+          }
+          Write-Host "Verified x64 MSI payload and install/uninstall actions; SHA-256: $((Get-FileHash -LiteralPath $msi.FullName).Hash)"
+
+      - name: Upload verified Windows x64 MSI
+        if: inputs.upload_installer && matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sunshine-windows-x64-msi
+          path: artifacts/Sunshine-Windows-AMD64-installer.msi
+          if-no-files-found: error
+
       - name: Upload loopback portable ZIP
-        if: inputs.loopback_x64 && matrix.arch == 'x86_64'
+        if: inputs.loopback_x64 && !inputs.installer_only && matrix.arch == 'x86_64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: sunshine-loopback-portable-x64
@@ -505,6 +638,7 @@ jobs:
           compression-level: 0
 
       - name: Package Windows Debug Info
+        if: ${{ !inputs.installer_only }}
         shell: pwsh
         working-directory: build
         run: |
@@ -519,6 +653,7 @@ jobs:
             a "../artifacts/Sunshine-${{ matrix.name }}-debuginfo.7z" "*.dbg"
 
       - name: Upload Artifacts
+        if: ${{ !inputs.installer_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: build-${{ matrix.name }}

@@ -1,0 +1,22 @@
+---
+name: Sunshine Windows x64 Installer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sunshine-installer-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-feature:
+    name: Windows x64 from feature commit
+    if: github.ref == 'refs/heads/feat/loopback-gamestream'
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      loopback_x64: true
+      upload_installer: true
+      installer_only: true
+      publish_release: 'false'
+      release_commit: ${{ github.sha }}
+      release_version: '0.0.0'
+
