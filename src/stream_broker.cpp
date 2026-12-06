@@ -706,7 +706,7 @@ namespace stream_broker {
     }
 
     /** @brief Own and revoke all role workers before a different logon is allowed to bind these pipe names. */
-    void serve_generation(const std::array<handle_t, pipe_instances> &instances, DWORD session, const identity_t &console, HANDLE token, bool system, const image_t &self, const std::optional<image_t> &binding, const std::optional<image_t> &installed, std::stop_token stop, HANDLE wake) {
+    void serve_generation(std::array<handle_t, pipe_instances> &instances, DWORD session, const identity_t &console, HANDLE token, bool system, const image_t &self, const std::optional<image_t> &binding, const std::optional<image_t> &installed, std::stop_token stop, HANDLE wake) {
       if (stop.stop_requested() || (system && !current_logon(session, console))) {
         return;
       }
@@ -720,7 +720,7 @@ namespace stream_broker {
       auto stop_instances = util::fail_guard([&] {
         generation.request_stop();
       });
-      for (const auto &instance : instances) {
+      for (auto &instance : instances) {
         threads.emplace_back([&, pipe = instance.get()] {
           const auto live = [&] {
             return !generation.stop_requested() && WTSGetActiveConsoleSessionId() == session;
@@ -784,7 +784,7 @@ namespace stream_broker {
         if (!instances) {
           return {};
         }
-        return std::jthread([session, console = std::move(*console), token = std::move(console_token), self = std::move(*self), binding = std::move(binding), installed = std::move(installed), instances = std::move(*instances)](std::stop_token stop) {
+        return std::jthread([session, console = std::move(*console), token = std::move(console_token), self = std::move(*self), binding = std::move(binding), installed = std::move(installed), instances = std::move(*instances)](std::stop_token stop) mutable {
           serve_generation(instances, session, console, token.get(), false, self, binding, installed, stop, nullptr);
         });
       }
@@ -794,7 +794,7 @@ namespace stream_broker {
       if (!wake) {
         return {};
       }
-      return std::jthread([self = std::move(*self), installed = std::move(installed), wake = std::move(wake)](std::stop_token stop) {
+      return std::jthread([self = std::move(*self), installed = std::move(installed), wake = std::move(wake)](std::stop_token stop) mutable {
         try {
           const std::stop_callback cancel {stop, [&] {
                                              SetEvent(wake.get());
