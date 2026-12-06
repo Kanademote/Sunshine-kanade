@@ -18,6 +18,23 @@ namespace remote_capture {
   inline constexpr std::uint32_t max_access_unit_size = 4U * 1024U * 1024U;
   inline constexpr std::uint32_t rdm1_header_size = 16;
 
+  /** @brief Fixed producer exit statuses for terminal failures; no source identifiers or raw HRESULTs. */
+  enum class worker_failure : int {
+    unclassified = 15,
+    acquire_access_lost = 21,
+    acquire_access_denied = 22,
+    acquire_abandoned = 23,
+    snapshot_reinit = 24,
+    snapshot_error = 25,
+    snapshot_interrupted = 26,
+    factory_stale = 27,
+    callback_stop = 28,
+    release_error = 29,
+    display_init = 30,
+    encode_device_init = 31,
+    worker_exception = 32,
+  };
+
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 
   /**
@@ -35,6 +52,15 @@ namespace remote_capture {
   /** @brief Check the immutable authorized primary and desktop; latch violations until process exit. */
   bool capture_context_valid() noexcept;
 
+  /** @brief Preserve the first terminal cause so a later teardown callback cannot overwrite it. */
+  void note_worker_failure(worker_failure cause) noexcept;
+
+  /** @brief Classify the raw AcquireNextFrame reinit result before its HRESULT is lost. */
+  void note_acquire_reinit(long result) noexcept;
+
+  /** @brief Consume the joined generation's failure classification. */
+  worker_failure take_worker_failure() noexcept;
+
   /** @brief Record the terminal DDX stage and status, without restarting the display thread. */
   void note_ddx_stop(std::string_view stage, platf::capture_e status) noexcept;
 
@@ -45,6 +71,9 @@ namespace remote_capture {
   inline constexpr bool desktop_guard_active() noexcept {
     return false;
   }
+
+  /** @brief No restricted acquisition is active on this architecture. */
+  inline constexpr void note_acquire_reinit(long) noexcept {}
 
   /** @brief No restricted DDX worker is active on this architecture. */
   inline constexpr void note_ddx_stop(std::string_view, platf::capture_e) noexcept {}

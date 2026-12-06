@@ -58,6 +58,12 @@ The same binary and reader on the controller produced 611 complete units (11 key
 
 With diagnostic build `152a3c4` and the ordinary RustDesk controller disconnected, the cloud reader received 40 complete units and 2 keyframes (last producer timestamp 2888 ms) before exit 15. The only terminal diagnostic was `RDM_DXGI_CAPTURE stage=release status=1`. In the selected DDX backend this is `IDXGIOutputDuplication::ReleaseFrame()` returning `DXGI_ERROR_ACCESS_LOST`. It identifies the duplication object that needs replacement, not the external cause of the loss.
 
+### Recovery trial: Sunshine `1df273e` and RustDesk `104057a`
+
+With the ordinary RustDesk controller disconnected, the same cloud reader reached its 20-second limit and was stopped by the operator, not by the encoder. It discarded 286 complete frames, verified SPS/PPS before IDR in all 15 flagged keyframes and observed no timestamp reversal (last PTS 20332 ms; largest inter-frame gap 517 ms). The producer reported four release-loss events within that interval. This establishes same-process recovery on the cloud PC, not uninterrupted 30 FPS.
+
+In the subsequent authenticated relay session we verified the actual child executable matched the tested SHA-256. The capture child repeatedly exited with code 15; the receiver PID changed on reconnect. A verified receiver did launch the windowed player, but the observed Moonlight window was black. Neither remote marker change was confirmed. Do not infer a release loss on these attempts from generic exit code 15. The original service was restored after the trial.
+
 ### Two startup failures that can look like an empty stream
 
 - **Producer:** With the Windows x64 CI package, a pipe that closed before its first `RDM1` header was reproducible by changing only the child working directory from an ordinary drive path to its `\\?\` spelling. Changing only the executable path did not cause that result. A 16-byte header from a standalone capture distinguishes an early startup failure from a downstream playback problem; it does not prove that a frame reached the player.

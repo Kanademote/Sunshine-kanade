@@ -21,6 +21,7 @@
   // clang-format off
   #include <winsock2.h>
   #include <windows.h>
+  #include <dxgi.h>
   // clang-format on
 
   // local includes
@@ -54,7 +55,6 @@ namespace remote_capture {
       context_revoked = 12,
       encoder_probe_failed = 13,
       h264_unavailable = 14,
-      worker_stopped = 15,
       idr_timeout = 16,
       invalid_packet = 17,
       invalid_record = 18,
@@ -62,6 +62,7 @@ namespace remote_capture {
       timestamp_exhausted = 20,
     };
 
+    std::atomic<worker_failure> failure {worker_failure::unclassified};
     std::atomic_bool active {false};
     std::atomic_bool revoked {false};
     std::atomic_bool release_lost {false};  ///< One terminal indication from the active DDX capture loop.
@@ -205,10 +206,43 @@ namespace remote_capture {
     return result;
   }
 
+  void note_worker_failure(worker_failure cause) noexcept {
+    auto expected = worker_failure::unclassified;
+    failure.compare_exchange_strong(expected, cause);
+  }
+
+  void note_acquire_reinit(long result) noexcept {
+    switch (result) {
+      case DXGI_ERROR_ACCESS_LOST:
+        note_worker_failure(worker_failure::acquire_access_lost);
+        break;
+      case DXGI_ERROR_ACCESS_DENIED:
+        note_worker_failure(worker_failure::acquire_access_denied);
+        break;
+      case WAIT_ABANDONED:
+        note_worker_failure(worker_failure::acquire_abandoned);
+        break;
+    }
+  }
+
+  worker_failure take_worker_failure() noexcept {
+    return failure.exchange(worker_failure::unclassified);
+  }
+
   void note_ddx_stop(std::string_view stage, platf::capture_e status) noexcept {
     // In this child the backend is fixed to DDX. Only its explicit ReleaseFrame maps
     // ACCESS_LOST to release/reinit; AcquireNextFrame also maps ACCESS_DENIED to reinit.
     release_lost.store(stage == "release" && status == platf::capture_e::reinit);
+    if (stage == "snapshot") {
+      note_worker_failure(status == platf::capture_e::reinit ? worker_failure::snapshot_reinit : status == platf::capture_e::interrupted ? worker_failure::snapshot_interrupted :
+                                                                                                                                           worker_failure::snapshot_error);
+    } else if (stage == "factory_stale") {
+      note_worker_failure(worker_failure::factory_stale);
+    } else if (stage == "callback_stop") {
+      note_worker_failure(worker_failure::callback_stop);
+    } else if (stage == "release" && status != platf::capture_e::reinit) {
+      note_worker_failure(worker_failure::release_error);
+    }
   }
 
   bool take_ddx_release_loss() noexcept {
@@ -436,8 +470,12 @@ namespace remote_capture {
       if (!capture_context_valid()) {
         return context_revoked;
       }
-      if (worker_failed || !take_ddx_release_loss()) {
-        return worker_stopped;
+      const auto cause = take_worker_failure();
+      if (worker_failed) {
+        return static_cast<int>(worker_failure::worker_exception);
+      }
+      if (!take_ddx_release_loss()) {
+        return static_cast<int>(cause);
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }

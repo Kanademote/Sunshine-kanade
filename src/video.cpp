@@ -1817,6 +1817,11 @@ namespace video {
     capture_display_switches().poll(switch_display_event).apply(display_p, display_names.size(), applied_display_generation);
     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
     if (!disp) {
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+      if (remote_capture::desktop_guard_active()) {
+        remote_capture::note_worker_failure(remote_capture::worker_failure::display_init);
+      }
+#endif
       return;
     }
     display_wp = disp;
@@ -3246,6 +3251,11 @@ namespace video {
 
       auto encode_device = make_encode_device(*display, encoder, config);
       if (!encode_device) {
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+        if (remote_capture::desktop_guard_active()) {
+          remote_capture::note_worker_failure(remote_capture::worker_failure::encode_device_init);
+        }
+#endif
         return;
       }
 

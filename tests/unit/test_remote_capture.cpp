@@ -16,6 +16,9 @@
   #include "src/platform/common.h"
   #include "src/remote_capture.h"
 
+  // platform includes
+  #include <dxgi.h>
+
 namespace {
   /**
    * @brief SPS, PPS and IDR with a mixture of four- and three-byte Annex-B start codes.
@@ -87,6 +90,20 @@ TEST(RemoteCaptureTest, OnlyTerminalDdxReleaseLossRequestsOneFreshWorker) {
   remote_capture::note_ddx_stop("release", reinit);
   EXPECT_TRUE(remote_capture::take_ddx_release_loss());
   EXPECT_FALSE(remote_capture::take_ddx_release_loss());
+  EXPECT_EQ(remote_capture::take_worker_failure(), remote_capture::worker_failure::snapshot_reinit);
+}
+
+TEST(RemoteCaptureTest, ReportsDistinctAcquireFailuresWithoutRecoveringOrLeakingIntoNextWorker) {
+  auto check = [](long hr, int expected) {
+    remote_capture::note_acquire_reinit(hr);
+    remote_capture::note_ddx_stop("snapshot", platf::capture_e::reinit);
+    EXPECT_FALSE(remote_capture::take_ddx_release_loss());
+    EXPECT_EQ(static_cast<int>(remote_capture::take_worker_failure()), expected);
+    EXPECT_EQ(remote_capture::take_worker_failure(), remote_capture::worker_failure::unclassified);
+  };
+  check(DXGI_ERROR_ACCESS_LOST, 21);
+  check(DXGI_ERROR_ACCESS_DENIED, 22);
+  check(WAIT_ABANDONED, 23);
 }
 
 TEST(RemoteCaptureTest, FreshEncoderCannotReusePreviousGenerationParameterSets) {
