@@ -29,6 +29,7 @@
   #include "globals.h"
   #include "loopback_ingest.h"
   #include "remote_capture.h"
+  #include "stream_broker.h"
   #include "video.h"
 
 namespace platf::dxgi {
@@ -146,7 +147,14 @@ namespace remote_capture {
     bool write_all(HANDLE output, std::span<const std::uint8_t> bytes) {
       while (!bytes.empty()) {
         DWORD written = 0;
-        if (!WriteFile(output, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) || !written) {
+        std::uint32_t broker_count = 0;
+        const bool written_ok = stream_broker::uses_broker_media() ?
+                                  stream_broker::media_io(output, const_cast<std::uint8_t *>(bytes.data()), static_cast<std::uint32_t>(bytes.size()), broker_count, true) :
+                                  WriteFile(output, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) != 0;
+        if (stream_broker::uses_broker_media()) {
+          written = broker_count;
+        }
+        if (!written_ok || !written) {
           return false;
         }
         bytes = bytes.subspan(written);
@@ -322,7 +330,7 @@ namespace remote_capture {
     return result;
   }
 
-  int run(int argc, char *argv[]) {
+  int run(int argc, char *argv[], std::string_view broker_display) {
     auto output = take_output_pipe();
     if (!output) {
       return 2;
@@ -337,7 +345,7 @@ namespace remote_capture {
       return 2;
     }
 
-    const char *display = std::getenv(display_environment.data());
+    const char *display = broker_display.empty() ? std::getenv(display_environment.data()) : broker_display.data();
     if (!display || !*display || !ordinary_user() || !current_desktop_is_interactive_default() || !is_current_primary_monitor(display)) {
       diagnostic("capture requires an unelevated console user on WinSta0 Default and the named primary display");
       return 3;
@@ -454,6 +462,9 @@ namespace remote_capture {
         }
         if (!capture_context_valid()) {
           return context_revoked;
+        }
+        if (!sent_any && stream_broker::uses_broker_media() && !stream_broker::worker_ready()) {
+          return first_pipe_write_failed;
         }
         if (!write_all(output.get(), record)) {
           return sent_any ? 0 : first_pipe_write_failed;

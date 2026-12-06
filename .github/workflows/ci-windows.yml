@@ -363,6 +363,17 @@ jobs:
           $images = @(Get-ChildItem $package -Recurse -File -Filter sunshine.exe)
           if ($images.Count -ne 1) { throw 'Expected exactly one packaged Sunshine executable' }
           $image = $images[0]
+          if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($image.FullName)).Contains('KANADE_SUNSHINE_STREAM_IPC_V1')) {
+            throw 'Resident Sunshine broker capability is missing from the packaged executable'
+          }
+          # An ordinary caller without inherited broker handles cannot act as a worker.
+          $orphan = Start-Process $image.FullName -ArgumentList '--rustdesk-stream-worker capture 1' -WorkingDirectory $image.DirectoryName -PassThru
+          try {
+            if (!$orphan.WaitForExit(10000) -or $orphan.ExitCode -ne 2) { throw 'Unbound broker worker was not rejected' }
+          } finally {
+            if (!$orphan.HasExited) { $orphan.Kill(); $orphan.WaitForExit() }
+            $orphan.Dispose()
+          }
           # A malformed capture invocation must fail before touching a display or emitting media.
           $captureOut = Join-Path $env:RUNNER_TEMP 'capture-cli.stdout'
           $capture = Start-Process $image.FullName -ArgumentList '--rustdesk-capture 0 720 30 8000' -WorkingDirectory $image.DirectoryName -RedirectStandardOutput $captureOut -PassThru

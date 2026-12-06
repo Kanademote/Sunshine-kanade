@@ -131,7 +131,8 @@ namespace remote_capture {
    * @brief Run the isolated Windows capture child mode.
    * @param argc Process argument count.
    * @param argv Process argument vector.
+   * @param broker_display Fixed physical display identity from the authorized broker request, or empty for the original CLI.
    * @return Process exit status.
    */
-  int run(int argc, char *argv[]);
+  int run(int argc, char *argv[], std::string_view broker_display = {});
 }  // namespace remote_capture

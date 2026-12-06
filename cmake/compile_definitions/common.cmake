@@ -176,6 +176,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/loopback_fixture.h"
         "${CMAKE_SOURCE_DIR}/src/loopback_ingest.cpp"
         "${CMAKE_SOURCE_DIR}/src/loopback_ingest.h"
+        "${CMAKE_SOURCE_DIR}/src/stream_broker.cpp"
+        "${CMAKE_SOURCE_DIR}/src/stream_broker.h"
         "${CMAKE_SOURCE_DIR}/src/video.cpp"
         "${CMAKE_SOURCE_DIR}/src/video.h"
         "$<$<AND:$<PLATFORM_ID:Windows>,$<EQUAL:${CMAKE_SIZEOF_VOID_P},8>>:${CMAKE_SOURCE_DIR}/src/remote_capture.cpp>"

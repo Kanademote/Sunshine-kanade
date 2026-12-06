@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -79,6 +80,9 @@ namespace nvhttp {
    * @examples_end
    */
   void start();
+
+  /** @brief Run the isolated loopback service after notifying that both native HTTP acceptors are bound. */
+  void start_loopback(const std::function<bool()> &on_bound);
 
   /**
    * @brief Setup the nvhttp server.

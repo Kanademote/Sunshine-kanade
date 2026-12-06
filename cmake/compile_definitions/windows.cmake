@@ -103,8 +103,11 @@ list(PREPEND PLATFORM_LIBRARIES
         minhook::minhook
         ntdll
         setupapi
+        shell32
         shlwapi
         synchronization.lib
+        uuid
+        wtsapi32
         userenv
         ws2_32
         wsock32

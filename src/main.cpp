@@ -48,6 +48,7 @@
 #include "process.h"
 #include "remote_capture.h"
 #include "rtsp.h"
+#include "stream_broker.h"
 #include "system_tray.h"
 #include "upnp.h"
 #include "video.h"
@@ -183,16 +184,20 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
  * @param argc Process argument count (no normal configuration arguments allowed).
  * @param argv Process arguments, including state directory and optional base port.
  * @param ingest Use pre-encoded media from inherited stdin instead of the fixture.
+ * @param broker_profile Fixed local profile for a broker worker; absent for the legacy CLI.
+ * @param pairing_only Start the isolated pairing service without a media listener.
  * @return Nonzero for invalid arguments or failed startup.
  */
-static int run_loopback_gamestream(int argc, char *argv[], bool ingest) {
+static int run_loopback_gamestream(int argc, char *argv[], bool ingest, std::optional<std::filesystem::path> broker_profile = std::nullopt, bool pairing_only = false) {
   namespace fs = std::filesystem;
 
-  if ((argc != 3 && argc != 4) || !*argv[2]) {
+  if (!broker_profile && ((argc != 3 && argc != 4) || !*argv[2])) {
     std::cerr << "Usage: sunshine " << argv[1] << " <state-dir> [base-port]\n";
     return 2;
   }
-  if (argc == 4) {
+  if (broker_profile) {
+    config::sunshine.port = stream_broker::base_port;
+  } else if (argc == 4) {
     const auto port = config::parse_loopback_port(argv[3]);
     if (!port) {
       std::cerr << "Loopback GameStream base port must be a decimal number in 1029..65514\n";
@@ -201,7 +206,7 @@ static int run_loopback_gamestream(int argc, char *argv[], bool ingest) {
     config::sunshine.port = *port;
   }
 
-  if (!ingest && !loopback_fixture::available()) {
+  if (!ingest && !pairing_only && !loopback_fixture::available()) {
     std::cerr << "Loopback GameStream requires the libx264 and Opus encoders.\n";
     return 1;
   }
@@ -213,11 +218,14 @@ static int run_loopback_gamestream(int argc, char *argv[], bool ingest) {
     }
   });
   try {
-    const auto directory = fs::absolute(fs::path {argv[2]});
+    const auto directory = broker_profile ? *broker_profile : fs::absolute(fs::path {argv[2]});
     if (!ingest) {
       fs::create_directories(directory);
     }
     const auto state_dir = fs::canonical(directory);
+    if (broker_profile && _wcsicmp(directory.lexically_normal().c_str(), state_dir.c_str()) != 0) {
+      return 2;
+    }
     // Keep two sidecars from changing the same TLS and pairing state even when
     // launched with different base ports. This file never contains secrets.
     state_lock = CreateFileW((state_dir / "loopback.lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -255,6 +263,7 @@ static int run_loopback_gamestream(int argc, char *argv[], bool ingest) {
 
   config::loopback_gamestream = true;
   config::loopback_gamestream_ingest = ingest;
+  config::loopback_gamestream_pair_only = pairing_only;
   config::sunshine.address_family = "ipv4";
   config::sunshine.bind_address = "127.0.0.1";
   config::sunshine.system_tray = false;
@@ -267,7 +276,9 @@ static int run_loopback_gamestream(int argc, char *argv[], bool ingest) {
   config::input.native_pen_touch = false;
 
   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
-  BOOST_LOG(info) << "Loopback GameStream: " << (ingest ? "encoded stdin" : "synthetic Desktop") << " only at 127.0.0.1 (base port " << config::sunshine.port << ")";
+  BOOST_LOG(info) << "Loopback GameStream: " << (ingest ? "encoded stdin" : pairing_only ? "pairing only" :
+                                                                                           "synthetic Desktop")
+                  << " only at 127.0.0.1 (base port " << config::sunshine.port << ")";
   if (http::init()) {
     BOOST_LOG(error) << "Could not initialize Loopback GameStream TLS identity";
     return 1;
@@ -296,25 +307,32 @@ static int run_loopback_gamestream(int argc, char *argv[], bool ingest) {
 
   std::promise<bool> rtsp_bound;
   auto rtsp_result = rtsp_bound.get_future();
-  std::jthread rtsp_thread {[&] {
-    try {
-      rtsp_stream::start(&rtsp_bound);
-    } catch (const std::exception &ex) {
-      BOOST_LOG(error) << "Loopback GameStream could not start RTSP: "sv << ex.what();
-      lifetime::desired_exit_code.store(1);
-      shutdown->raise(true);
+  std::jthread rtsp_thread;
+  if (!pairing_only) {
+    rtsp_thread = std::jthread {[&] {
       try {
-        rtsp_bound.set_value(false);
-      } catch (const std::future_error &) {
-        // The listen socket became ready before a later startup operation failed.
+        rtsp_stream::start(&rtsp_bound);
+      } catch (const std::exception &ex) {
+        BOOST_LOG(error) << "Loopback GameStream could not start RTSP: "sv << ex.what();
+        lifetime::desired_exit_code.store(1);
+        shutdown->raise(true);
+        try {
+          rtsp_bound.set_value(false);
+        } catch (const std::future_error &) {
+          // The listen socket became ready before a later startup operation failed.
+        }
       }
-    }
-  }};
-  const bool started_rtsp = rtsp_result.get();
+    }};
+  }
+  const bool started_rtsp = pairing_only || rtsp_result.get();
   if (started_rtsp && !shutdown->view(std::chrono::milliseconds {0})) {
     std::jthread nvhttp_thread {[&] {
       try {
-        nvhttp::start();
+        if (broker_profile) {
+          nvhttp::start_loopback(stream_broker::worker_ready);
+        } else {
+          nvhttp::start();
+        }
       } catch (const std::exception &ex) {
         BOOST_LOG(error) << "Loopback GameStream could not start HTTP(S): "sv << ex.what();
         lifetime::desired_exit_code.store(1);
@@ -323,7 +341,9 @@ static int run_loopback_gamestream(int argc, char *argv[], bool ingest) {
     }};
     shutdown->view();
   }
-  rtsp_thread.join();
+  if (rtsp_thread.joinable()) {
+    rtsp_thread.join();
+  }
   if (ingest_reader.joinable()) {
     ingest_reader.request_stop();
     ingest_reader.join();
@@ -427,6 +447,21 @@ int main(int argc, char *argv[]) {
   }
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+  if (argc > 1 && argv[1] == stream_broker::worker_command) {
+    stream_broker::operation role;
+    std::string display;
+    auto profile = stream_broker::initialize_worker(argc, argv, role, display);
+    if (!profile) {
+      return 2;
+    }
+    if (role == stream_broker::operation::capture) {
+      char command[] = "--rustdesk-capture";
+      char width[] = "1280", height[] = "720", fps[] = "30", bitrate[] = "8000";
+      char *capture_argv[] {argv[0], command, width, height, fps, bitrate};
+      return remote_capture::run(6, capture_argv, display);
+    }
+    return run_loopback_gamestream(argc, argv, role == stream_broker::operation::ingest, std::move(profile), role == stream_broker::operation::pair);
+  }
   if (loopback) {
     return run_loopback_gamestream(argc, argv, ingest);
   }
@@ -678,6 +713,9 @@ int main(int argc, char *argv[]) {
     return lifetime::desired_exit_code;
   }
 
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+  auto rustdesk_broker = stream_broker::start(config::sunshine.rustdesk_client_path);
+#endif
   std::jthread httpThread {nvhttp::start};
   std::jthread configThread {confighttp::start};
   std::jthread rtspThread {rtsp_stream::start, nullptr};
@@ -733,6 +771,12 @@ int main(int argc, char *argv[]) {
 
   mainThreadLoop(shutdown_event);
 
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+  rustdesk_broker.request_stop();
+  if (rustdesk_broker.joinable()) {
+    rustdesk_broker.join();
+  }
+#endif
   permission_watcher.request_stop();
   if (permission_watcher.joinable()) {
     permission_watcher.join();

@@ -411,6 +411,9 @@ namespace config {
     // List of allowed origins for CSRF protection (e.g., "https://example.com,https://app.example.com")
     // Comma-separated list of additional origins. Default includes localhost variants and web UI port.
     std::vector<std::string> csrf_allowed_origins;  ///< Additional origins allowed by CSRF validation.
+#ifdef _WIN32
+    std::string rustdesk_client_path;  ///< Local ordinary-user binding; ignored by the privileged broker.
+#endif
   };
 
   extern video_t video;
@@ -425,6 +428,9 @@ namespace config {
 
   /** True only for the CLI loopback role that reads pre-encoded media from inherited stdin. */
   extern bool loopback_gamestream_ingest;
+
+  /** True only for the isolated broker worker that permits pairing but never streaming. */
+  extern bool loopback_gamestream_pair_only;
 
   /** Application ID of the synthetic Desktop advertised by the loopback role. */
   inline constexpr int loopback_desktop_app_id = 1;

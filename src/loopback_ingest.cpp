@@ -18,6 +18,7 @@
 #include "entry_handler.h"
 #include "globals.h"
 #include "logging.h"
+#include "stream_broker.h"
 #include "video.h"
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
@@ -265,7 +266,14 @@ namespace loopback_ingest {
         }
         DWORD received = 0;
         const auto count = static_cast<DWORD>(std::min<std::size_t>({buffer.size(), available, 64 * 1024}));
-        if (!ReadFile(pipe, buffer.data(), count, &received, nullptr) || received == 0) {
+        std::uint32_t broker_count = 0;
+        const bool read_ok = stream_broker::uses_broker_media() ?
+                               stream_broker::media_io(pipe, buffer.data(), count, broker_count, false) :
+                               ReadFile(pipe, buffer.data(), count, &received, nullptr) != 0;
+        if (stream_broker::uses_broker_media()) {
+          received = broker_count;
+        }
+        if (!read_ok || received == 0) {
           return read_result::invalid;
         }
         buffer = buffer.subspan(received);
@@ -293,6 +301,9 @@ namespace loopback_ingest {
         shutdown->raise(true);
         source.close();
       });
+      if (stream_broker::uses_broker_media() && !stream_broker::wait_media_gate()) {
+        return;
+      }
       try {
         while (!stopped()) {
           std::array<std::uint8_t, header_size> bytes {};

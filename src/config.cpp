@@ -887,10 +887,14 @@ namespace config {
     true,  // system_tray
     {},  // prep commands
     {},  // csrf_allowed_origins
+#ifdef _WIN32
+    {},  // rustdesk_client_path
+#endif
   };
 
   bool loopback_gamestream = false;  ///< Opt-in loopback host role; never read from normal config.
   bool loopback_gamestream_ingest = false;  ///< Opt-in pre-encoded media source; never read from normal config.
+  bool loopback_gamestream_pair_only = false;  ///< Broker worker dedicated to local pairing.
 
   std::optional<std::uint16_t> parse_loopback_port(std::string_view value) {
     if (value.empty()) {
@@ -1959,6 +1963,9 @@ namespace config {
 
     string_restricted_f(vars, "address_family", sunshine.address_family, {"ipv4"sv, "both"sv});
     string_f(vars, "bind_address", sunshine.bind_address);
+#ifdef _WIN32
+    string_f(vars, "rustdesk_client_path", sunshine.rustdesk_client_path);
+#endif
 
     bool upnp = false;
     bool_f(vars, "upnp"s, upnp);
@@ -2056,6 +2063,7 @@ namespace config {
 #ifdef _WIN32
     bool shortcut_launch = false;
     bool service_admin_launch = false;
+    std::optional<std::string> rustdesk_client_path;
 #endif
 
     for (auto x = 1; x < argc; ++x) {
@@ -2070,6 +2078,12 @@ namespace config {
         shortcut_launch = true;
       } else if (line == "--shortcut-admin"sv) {
         service_admin_launch = true;
+      } else if (line == "--rustdesk-client"sv) {
+        if (rustdesk_client_path || x + 1 >= argc || !*argv[x + 1]) {
+          std::cerr << "--rustdesk-client needs one absolute local executable path\n";
+          return -1;
+        }
+        rustdesk_client_path = argv[++x];
       }
 #endif
       else if (*line == '-') {
@@ -2130,6 +2144,11 @@ namespace config {
       // referenced in the config, so we may receive exceptions if
       // the path is incorrect or inaccessible.
       apply_config(std::move(vars));
+#ifdef _WIN32
+      if (rustdesk_client_path) {
+        sunshine.rustdesk_client_path = std::move(*rustdesk_client_path);
+      }
+#endif
       config_loaded = true;
     } catch (const std::filesystem::filesystem_error &err) {
       BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();

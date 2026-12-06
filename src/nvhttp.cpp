@@ -40,6 +40,7 @@
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
+#include "stream_broker.h"
 #include "string_hash.h"
 #include "system_tray.h"
 #include "utility.h"
@@ -1058,9 +1059,21 @@ namespace nvhttp {
       return std::nullopt;
     }
 
-    std::cout << "Loopback GameStream: enter the four-digit Moonlight PIN and press Enter: "sv << std::flush;
+    if (config::loopback_gamestream_pair_only) {
+  #if defined(_M_X64) || defined(__x86_64__)
+      stream_broker::pin_needed(true);
+  #endif
+    } else {
+      std::cout << "Loopback GameStream: enter the four-digit Moonlight PIN and press Enter: "sv << std::flush;
+    }
     auto end_prompt = util::fail_guard([] {
-      std::cout << std::endl;
+      if (config::loopback_gamestream_pair_only) {
+  #if defined(_M_X64) || defined(__x86_64__)
+        stream_broker::pin_needed(false);
+  #endif
+      } else {
+        std::cout << std::endl;
+      }
     });
     std::string pin;
     bool extra_input = false;
@@ -1872,6 +1885,10 @@ namespace nvhttp {
   std::pair<bool, std::string> get_client_status(const std::string_view cert_pem);
 
   void start() {
+    start_loopback({});
+  }
+
+  void start_loopback(const std::function<bool()> &on_bound) {
     platf::set_thread_name("nvhttp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
 
@@ -1983,15 +2000,17 @@ namespace nvhttp {
     if (!config::loopback_gamestream) {
       https_server.resource["^/appasset$"]["GET"] = appasset;
     }
-    https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
-      launch(host_audio, https_server, resp, req);
-    };
-    https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
-      resume(host_audio, resp, req);
-    };
-    https_server.resource["^/cancel$"]["GET"] = [&https_server](auto resp, auto req) {
-      cancel(https_server, resp, req);
-    };
+    if (!config::loopback_gamestream_pair_only) {
+      https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
+        launch(host_audio, https_server, resp, req);
+      };
+      https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
+        resume(host_audio, resp, req);
+      };
+      https_server.resource["^/cancel$"]["GET"] = [&https_server](auto resp, auto req) {
+        cancel(https_server, resp, req);
+      };
+    }
 
     https_server.config.reuse_address = !config::loopback_gamestream;
     https_server.config.address = net::get_bind_address(address_family);
@@ -2014,6 +2033,10 @@ namespace nvhttp {
       http_server.io_service = std::make_shared<boost::asio::io_context>();
       https_server.start();
       http_server.start();
+      if (on_bound && !on_bound()) {
+        shutdown_event->raise(true);
+        return;
+      }
       const auto serve_loopback = [&](boost::asio::io_context &context) {
         try {
           context.run();
