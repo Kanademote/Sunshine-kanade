@@ -72,6 +72,12 @@ function removeCmd(index) {
       <div class="form-text">{{ $t('config.sunshine_name_desc') }}</div>
     </div>
 
+    <div class="mb-3" v-if="platform === 'windows'">
+      <label for="rustdesk_client_path" class="form-label">{{ $t('config.rustdesk_client_path') }}</label>
+      <input type="text" class="form-control" id="rustdesk_client_path" v-model="config.rustdesk_client_path" />
+      <div class="form-text">{{ $t('config.rustdesk_client_path_desc') }}</div>
+    </div>
+
     <!-- Log Level -->
     <div class="mb-3">
       <label for="min_log_level" class="form-label">{{ $t('config.min_log_level') }}</label>

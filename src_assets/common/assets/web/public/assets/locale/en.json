@@ -421,6 +421,8 @@
     "qsv_slow_hevc": "Allow Slow HEVC Encoding",
     "qsv_slow_hevc_desc": "This can enable HEVC encoding on older Intel GPUs, at the cost of higher GPU usage and worse performance.",
     "restart_note": "Sunshine is restarting to apply changes.",
+    "rustdesk_client_path": "Portable RustDesk executable",
+    "rustdesk_client_path_desc": "Absolute local path to the portable Kanademote RustDesk executable allowed to use hardware streaming. Applies only when Sunshine runs as a regular Windows user, not as the Windows service. Leave blank if you do not use portable RustDesk.",
     "search_options": "Search configuration options...",
     "stream_audio": "Stream Audio",
     "stream_audio_desc": "Whether to stream audio or not. Disabling this can be useful for streaming headless displays as second monitors.",

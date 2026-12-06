@@ -176,6 +176,19 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### rustdesk_client_path
+
+Windows only. Set this to the absolute local path of the portable Kanademote RustDesk executable that Sunshine
+should allow to request hardware streaming. This option authorizes the specified executable; it does not launch it.
+It applies only when Sunshine runs as a regular user. The Windows service ignores this option and verifies the
+installed RustDesk service executable instead.
+
+Default: blank (no portable executable authorized).
+
+```ini
+rustdesk_client_path = C:\Users\Alice\Apps\RustDesk\rustdesk.exe
+```
+
 ### min_log_level
 
 <table>
