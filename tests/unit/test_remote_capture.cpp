@@ -93,12 +93,15 @@ TEST(RemoteCaptureTest, OnlyTerminalDdxReleaseLossRequestsOneFreshWorker) {
   EXPECT_EQ(remote_capture::take_worker_failure(), remote_capture::worker_failure::snapshot_reinit);
 }
 
-TEST(RemoteCaptureTest, ReportsDistinctAcquireFailuresWithoutRecoveringOrLeakingIntoNextWorker) {
+TEST(RemoteCaptureTest, ReopensOnlyLostDuplicationAndClearsCauseForNextWorker) {
   auto check = [](long hr, int expected) {
     remote_capture::note_acquire_reinit(hr);
     remote_capture::note_ddx_stop("snapshot", platf::capture_e::reinit);
     EXPECT_FALSE(remote_capture::take_ddx_release_loss());
-    EXPECT_EQ(static_cast<int>(remote_capture::take_worker_failure()), expected);
+    const auto cause = remote_capture::take_worker_failure();
+    EXPECT_EQ(static_cast<int>(cause), expected);
+    EXPECT_EQ(remote_capture::can_reopen_duplication(cause, false), hr == DXGI_ERROR_ACCESS_LOST);
+    EXPECT_EQ(remote_capture::can_reopen_duplication(cause, true), hr == DXGI_ERROR_ACCESS_LOST);
     EXPECT_EQ(remote_capture::take_worker_failure(), remote_capture::worker_failure::unclassified);
   };
   check(DXGI_ERROR_ACCESS_LOST, 21);

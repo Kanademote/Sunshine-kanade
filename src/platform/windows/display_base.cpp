@@ -178,7 +178,7 @@ namespace platf::dxgi {
       case WAIT_ABANDONED:
       case DXGI_ERROR_ACCESS_LOST:
       case DXGI_ERROR_ACCESS_DENIED:
-        if (remote_capture::desktop_guard_active()) {
+        if (remote_capture::desktop_guard_active() && remote_capture::capture_context_valid()) {
           remote_capture::note_acquire_reinit(status);
         }
         return capture_e::reinit;

@@ -474,7 +474,7 @@ namespace remote_capture {
       if (worker_failed) {
         return static_cast<int>(worker_failure::worker_exception);
       }
-      if (!take_ddx_release_loss()) {
+      if (!can_reopen_duplication(cause, take_ddx_release_loss())) {
         return static_cast<int>(cause);
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(100));

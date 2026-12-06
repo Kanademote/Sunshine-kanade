@@ -58,6 +58,11 @@ namespace remote_capture {
   /** @brief Classify the raw AcquireNextFrame reinit result before its HRESULT is lost. */
   void note_acquire_reinit(long result) noexcept;
 
+  /** @brief Only a positively identified lost duplication object can be reopened after authorization is rechecked. */
+  inline constexpr bool can_reopen_duplication(worker_failure cause, bool release_lost) noexcept {
+    return cause == worker_failure::acquire_access_lost || (release_lost && cause == worker_failure::unclassified);
+  }
+
   /** @brief Consume the joined generation's failure classification. */
   worker_failure take_worker_failure() noexcept;
 

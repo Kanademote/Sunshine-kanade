@@ -64,6 +64,8 @@ With the ordinary RustDesk controller disconnected, the same cloud reader reache
 
 In the subsequent authenticated relay session we verified the actual child executable matched the tested SHA-256. The capture child repeatedly exited with code 15; the receiver PID changed on reconnect. A verified receiver did launch the windowed player, but the observed Moonlight window was black. Neither remote marker change was confirmed. Do not infer a release loss on these attempts from generic exit code 15. The original service was restored after the trial.
 
+With diagnostic build `363ebf7` installed, the actual cloud capture child matched the expected executable hash. In the authenticated relay session it exited twice with code **21** (14:18:30 and 14:18:35 local time): `AcquireNextFrame` returned `DXGI_ERROR_ACCESS_LOST`. This differs from the standalone reader's release-side failure and from either access denial or an abandoned wait. The original service was restored. This diagnostic trial did not launch Moonlight.
+
 ### Two startup failures that can look like an empty stream
 
 - **Producer:** With the Windows x64 CI package, a pipe that closed before its first `RDM1` header was reproducible by changing only the child working directory from an ordinary drive path to its `\\?\` spelling. Changing only the executable path did not cause that result. A 16-byte header from a standalone capture distinguishes an early startup failure from a downstream playback problem; it does not prove that a frame reached the player.
