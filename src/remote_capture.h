@@ -10,6 +10,10 @@
 #include <string_view>
 #include <vector>
 
+namespace platf {
+  enum class capture_e : int;
+}
+
 namespace remote_capture {
   inline constexpr std::uint32_t max_access_unit_size = 4U * 1024U * 1024U;
   inline constexpr std::uint32_t rdm1_header_size = 16;
@@ -30,11 +34,20 @@ namespace remote_capture {
 
   /** @brief Check the immutable authorized primary and desktop; latch violations until process exit. */
   bool capture_context_valid() noexcept;
+
+  /** @brief Record the terminal DDX stage and status, without restarting the display thread. */
+  void note_ddx_stop(std::string_view stage, platf::capture_e status) noexcept;
+
+  /** @brief Consume a release-loss indication only after the previous producer has joined. */
+  bool take_ddx_release_loss() noexcept;
 #else
   /** @brief Restricted capture is unavailable on this architecture. */
   inline constexpr bool desktop_guard_active() noexcept {
     return false;
   }
+
+  /** @brief No restricted DDX worker is active on this architecture. */
+  inline constexpr void note_ddx_stop(std::string_view, platf::capture_e) noexcept {}
 
   /** @brief No restricted desktop can be authorized on this architecture. */
   inline constexpr bool current_desktop_is_interactive_default() noexcept {
@@ -53,6 +66,16 @@ namespace remote_capture {
    * @return True only when an exact current primary device match exists.
    */
   bool is_current_primary_monitor(std::string_view expected_name) noexcept;
+
+  /** @brief Decoder restart headers owned by one encoder generation; never shared across workers. */
+  class parameter_sets_t {
+  public:
+    /** @brief Restore missing SPS/PPS on an IDR using only this generation's in-band headers. */
+    std::vector<std::uint8_t> restore(std::span<const std::uint8_t> au);
+
+  private:
+    std::vector<std::uint8_t> sps, pps;  ///< Owned Annex B parameter sets.
+  };
 
   /**
    * @brief Build one fixed RDM1 video record for a complete Annex-B access unit.

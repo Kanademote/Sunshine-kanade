@@ -56,6 +56,8 @@ A separate reader on the cloud PC then drained the same producer directly, disca
 
 The same binary and reader on the controller produced 611 complete units (11 keyframes), reaching the 20 s limit and stopping only because the test ended. Repeating the cloud test after disconnecting the ordinary RustDesk controller still ended naturally with code 15: 9 complete units, 1 keyframe, first unit at 3.839 s, last producer timestamp 862 ms. The original RustDesk and SSH services were running. The observed failure therefore does not require this controller's native video subscription.
 
+With diagnostic build `152a3c4` and the ordinary RustDesk controller disconnected, the cloud reader received 40 complete units and 2 keyframes (last producer timestamp 2888 ms) before exit 15. The only terminal diagnostic was `RDM_DXGI_CAPTURE stage=release status=1`. In the selected DDX backend this is `IDXGIOutputDuplication::ReleaseFrame()` returning `DXGI_ERROR_ACCESS_LOST`. It identifies the duplication object that needs replacement, not the external cause of the loss.
+
 ### Two startup failures that can look like an empty stream
 
 - **Producer:** With the Windows x64 CI package, a pipe that closed before its first `RDM1` header was reproducible by changing only the child working directory from an ordinary drive path to its `\\?\` spelling. Changing only the executable path did not cause that result. A 16-byte header from a standalone capture distinguishes an early startup failure from a downstream playback problem; it does not prove that a frame reached the player.

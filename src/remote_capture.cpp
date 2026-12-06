@@ -64,6 +64,7 @@ namespace remote_capture {
 
     std::atomic_bool active {false};
     std::atomic_bool revoked {false};
+    std::atomic_bool release_lost {false};  ///< One terminal indication from the active DDX capture loop.
     std::string authorized_display;  ///< Written once before publishing active.
     using handle_t = util::safe_ptr_v2<void, BOOL, &CloseHandle>;
 
@@ -162,52 +163,57 @@ namespace remote_capture {
       return au.size();
     }
 
-    /** @brief Retain the encoder's own in-band parameter sets to restore headerless IDRs. */
-    struct parameter_sets_t {
-      std::vector<std::uint8_t> sps, pps;
-
-      /** @brief Restore missing headers before the first IDR without borrowing encoder-session memory. */
-      std::vector<std::uint8_t> restore(std::span<const std::uint8_t> au) {
-        std::vector<std::uint8_t> new_sps, new_pps;
-        for (auto pos = next_prefix(au, 0); pos < au.size();) {
-          auto header = pos + (au[pos + 2] == 1 ? 3 : 4);
-          if (header >= au.size()) {
-            return {};
-          }
-          auto type = au[header] & 31;
-          if (type == 1 || type == 5) {
-            break;
-          }
-          auto end = next_prefix(au, header + 1);
-          if (type == 7 || type == 8) {
-            auto &sets = type == 7 ? new_sps : new_pps;
-            sets.insert(sets.end(), au.begin() + pos, au.begin() + end);
-          }
-          pos = end;
-        }
-        const bool need_sps = new_sps.empty(), need_pps = new_pps.empty();
-        if (!need_sps) {
-          sps = std::move(new_sps);
-        }
-        if (!need_pps) {
-          pps = std::move(new_pps);
-        }
-        if (sps.empty() || pps.empty()) {
-          return {};
-        }
-        std::vector<std::uint8_t> result;
-        if (need_sps || need_pps) {
-          if (sps.size() + pps.size() + au.size() > max_access_unit_size) {
-            return {};
-          }
-          result.insert(result.end(), sps.begin(), sps.end());
-          result.insert(result.end(), pps.begin(), pps.end());
-        }
-        result.insert(result.end(), au.begin(), au.end());
-        return result;
-      }
-    };
   }  // namespace
+
+  std::vector<std::uint8_t> parameter_sets_t::restore(std::span<const std::uint8_t> au) {
+    std::vector<std::uint8_t> new_sps, new_pps;
+    for (auto pos = next_prefix(au, 0); pos < au.size();) {
+      auto header = pos + (au[pos + 2] == 1 ? 3 : 4);
+      if (header >= au.size()) {
+        return {};
+      }
+      auto type = au[header] & 31;
+      if (type == 1 || type == 5) {
+        break;
+      }
+      auto end = next_prefix(au, header + 1);
+      if (type == 7 || type == 8) {
+        auto &sets = type == 7 ? new_sps : new_pps;
+        sets.insert(sets.end(), au.begin() + pos, au.begin() + end);
+      }
+      pos = end;
+    }
+    const bool need_sps = new_sps.empty(), need_pps = new_pps.empty();
+    if (!need_sps) {
+      sps = std::move(new_sps);
+    }
+    if (!need_pps) {
+      pps = std::move(new_pps);
+    }
+    if (sps.empty() || pps.empty()) {
+      return {};
+    }
+    std::vector<std::uint8_t> result;
+    if (need_sps || need_pps) {
+      if (sps.size() + pps.size() + au.size() > max_access_unit_size) {
+        return {};
+      }
+      result.insert(result.end(), sps.begin(), sps.end());
+      result.insert(result.end(), pps.begin(), pps.end());
+    }
+    result.insert(result.end(), au.begin(), au.end());
+    return result;
+  }
+
+  void note_ddx_stop(std::string_view stage, platf::capture_e status) noexcept {
+    // In this child the backend is fixed to DDX. Only its explicit ReleaseFrame maps
+    // ACCESS_LOST to release/reinit; AcquireNextFrame also maps ACCESS_DENIED to reinit.
+    release_lost.store(stage == "release" && status == platf::capture_e::reinit);
+  }
+
+  bool take_ddx_release_loss() noexcept {
+    return release_lost.exchange(false);
+  }
 
   bool desktop_guard_active() noexcept {
     return active.load(std::memory_order_acquire);
@@ -336,84 +342,105 @@ namespace remote_capture {
     }
 
     video::config_t config {static_cast<int>(width), static_cast<int>(height), static_cast<int>(fps), static_cast<int>(fps * 100), static_cast<int>(bitrate), 1, 0, 0, video::format_h264, 0, 0, 0};
-    auto local_mail = std::make_shared<safe::mail_raw_t>();
-    auto shutdown = local_mail->event<bool>(mail::shutdown);
-    auto idr = local_mail->event<bool>(mail::idr);
-    // Never forward synthetic probe packets, even if a backend emitted more than one.
-    auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
-    while (packets->pop(std::chrono::milliseconds(0))) {}
-    std::atomic_bool done {false};
-    std::jthread worker([&] {
-      try {
-        video::capture(local_mail, config, nullptr);
-      } catch (...) {
-        diagnostic("video capture failed");
-      }
-      done.store(true);
-    });
-    auto stop = util::fail_guard([&] {
-      shutdown->raise(true);
-    });
-
     const auto start = std::chrono::steady_clock::now();
-    auto next_idr = start + std::chrono::seconds(2);
     auto last_key = start;
-    bool started = false;
-    parameter_sets_t sets;
-    while (!done.load() && !shutdown->peek()) {
+    auto next_idr = start + std::chrono::seconds(2);
+    bool sent_any = false;
+    auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
+    for (;;) {
       if (!capture_context_valid()) {
         return context_revoked;
       }
-      const auto now = std::chrono::steady_clock::now();
-      if (now - last_key > std::chrono::seconds(10)) {
-        diagnostic("encoder stopped producing restartable IDRs");
+      if (std::chrono::steady_clock::now() - last_key > std::chrono::seconds(10)) {
         return idr_timeout;
       }
-      if (now >= next_idr) {
-        idr->raise(true);
-        next_idr = now + std::chrono::seconds(2);
+      // The probe or previous joined worker may have left unconsumed packets.
+      while (packets->pop(std::chrono::milliseconds(0))) {}
+      auto local_mail = std::make_shared<safe::mail_raw_t>();
+      auto shutdown = local_mail->event<bool>(mail::shutdown);
+      auto idr = local_mail->event<bool>(mail::idr);
+      std::atomic_bool done {false};
+      bool worker_failed = false;
+      std::jthread worker([&] {
+        try {
+          video::capture(local_mail, config, nullptr);
+        } catch (...) {
+          worker_failed = true;
+          diagnostic("video capture failed");
+        }
+        done.store(true);
+      });
+      auto stop = util::fail_guard([&] {
+        shutdown->raise(true);
+      });
+
+      bool started = false;
+      parameter_sets_t sets;
+      while (!done.load() && !shutdown->peek() && !release_lost.load()) {
+        if (!capture_context_valid()) {
+          return context_revoked;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_key > std::chrono::seconds(10)) {
+          diagnostic("encoder stopped producing restartable IDRs");
+          return idr_timeout;
+        }
+        if (now >= next_idr) {
+          idr->raise(true);
+          next_idr = now + std::chrono::seconds(2);
+        }
+        // queue_t<unique_ptr<T>>::pop() returns the nullable unique_ptr itself, not optional<unique_ptr<T>>.
+        auto packet = packets->pop(std::chrono::milliseconds(100));
+        if (!packet) {
+          continue;
+        }
+        if (!packet->data() || !packet->data_size() || packet->data_size() > max_access_unit_size) {
+          return invalid_packet;
+        }
+        const bool key = packet->is_idr();
+        if (!started && !key) {
+          continue;
+        }
+        std::span<const std::uint8_t> au {packet->data(), packet->data_size()};
+        std::vector<std::uint8_t> restored;
+        if (key) {
+          restored = sets.restore(au);
+          au = restored;
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+        if (ms > UINT32_MAX) {
+          return timestamp_exhausted;
+        }
+        auto record = make_rdm1_record(au, key, static_cast<std::uint32_t>(ms));
+        if (record.empty()) {
+          return invalid_record;
+        }
+        if (done.load() || release_lost.load()) {
+          break;
+        }
+        if (!capture_context_valid()) {
+          return context_revoked;
+        }
+        if (!write_all(output.get(), record)) {
+          return sent_any ? 0 : first_pipe_write_failed;
+        }
+        if (key) {
+          last_key = now;
+          started = true;
+          sent_any = true;
+        }
       }
-      // queue_t<unique_ptr<T>>::pop() returns the nullable unique_ptr itself, not optional<unique_ptr<T>>.
-      auto packet = packets->pop(std::chrono::milliseconds(100));
-      if (!packet) {
-        continue;
-      }
-      if (!packet->data() || !packet->data_size() || packet->data_size() > max_access_unit_size) {
-        return invalid_packet;
-      }
-      const bool key = packet->is_idr();
-      if (!started && !key) {
-        continue;
-      }
-      std::span<const std::uint8_t> au {packet->data(), packet->data_size()};
-      std::vector<std::uint8_t> restored;
-      if (key) {
-        restored = sets.restore(au);
-        au = restored;
-      }
-      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
-      if (ms > UINT32_MAX) {
-        return timestamp_exhausted;
-      }
-      auto record = make_rdm1_record(au, key, static_cast<std::uint32_t>(ms));
-      if (record.empty()) {
-        return invalid_record;
-      }
-      if (done.load()) {
-        return worker_stopped;
-      }
+      // No old producer may publish after the next generation drains the shared queue.
+      shutdown->raise(true);
+      worker.join();
       if (!capture_context_valid()) {
         return context_revoked;
       }
-      if (!write_all(output.get(), record)) {
-        return started ? 0 : first_pipe_write_failed;
+      if (worker_failed || !take_ddx_release_loss()) {
+        return worker_stopped;
       }
-      if (key) {
-        last_key = now;
-        started = true;
-      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    return worker_stopped;
   }
 }  // namespace remote_capture
 #endif

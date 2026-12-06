@@ -13,6 +13,7 @@
   #include <vector>
 
   // local includes
+  #include "src/platform/common.h"
   #include "src/remote_capture.h"
 
 namespace {
@@ -71,6 +72,35 @@ TEST(RemoteCaptureTest, RejectsEmptyAndMalformedAnnexB) {
   invalid_restart[4] |= 0x80;  // Forbidden bit on an otherwise recognizable SPS.
   EXPECT_FALSE(remote_capture::contains_sps_pps_idr(invalid_restart));
   EXPECT_TRUE(remote_capture::make_rdm1_record(invalid_restart, true, 0).empty());
+}
+
+TEST(RemoteCaptureTest, OnlyTerminalDdxReleaseLossRequestsOneFreshWorker) {
+  using enum platf::capture_e;
+  remote_capture::note_ddx_stop("snapshot", reinit);  // Includes access denied at acquisition.
+  EXPECT_FALSE(remote_capture::take_ddx_release_loss());
+  remote_capture::note_ddx_stop("factory_stale", reinit);
+  EXPECT_FALSE(remote_capture::take_ddx_release_loss());
+  remote_capture::note_ddx_stop("context_release", reinit);
+  EXPECT_FALSE(remote_capture::take_ddx_release_loss());
+  remote_capture::note_ddx_stop("release", capture_error);
+  EXPECT_FALSE(remote_capture::take_ddx_release_loss());
+  remote_capture::note_ddx_stop("release", reinit);
+  EXPECT_TRUE(remote_capture::take_ddx_release_loss());
+  EXPECT_FALSE(remote_capture::take_ddx_release_loss());
+}
+
+TEST(RemoteCaptureTest, FreshEncoderCannotReusePreviousGenerationParameterSets) {
+  const std::array<std::uint8_t, 5> bare_idr {0, 0, 1, 0x65, 0x80};
+  remote_capture::parameter_sets_t previous;
+  EXPECT_TRUE(remote_capture::contains_sps_pps_idr(previous.restore(restart_au)));
+  EXPECT_TRUE(remote_capture::contains_sps_pps_idr(previous.restore(bare_idr)));
+
+  remote_capture::parameter_sets_t fresh;
+  EXPECT_TRUE(fresh.restore(bare_idr).empty());
+  auto new_headers = restart_au;
+  new_headers[5] = 0x81;
+  EXPECT_TRUE(remote_capture::contains_sps_pps_idr(fresh.restore(new_headers)));
+  EXPECT_NE(previous.restore(bare_idr), fresh.restore(bare_idr));
 }
 
 TEST(RemoteCaptureTest, EnforcesInclusiveAccessUnitSizeLimit) {

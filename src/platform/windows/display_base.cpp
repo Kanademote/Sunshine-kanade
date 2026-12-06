@@ -232,6 +232,7 @@ namespace platf::dxgi {
     // Encoder probing uses dummy images, not this capture loop. Report only its terminal path.
     auto terminal = [](const char *stage, capture_e observed, capture_e result) {
       if (remote_capture::desktop_guard_active()) {
+        remote_capture::note_ddx_stop(stage, observed);
         std::fprintf(stderr, "RDM_DXGI_CAPTURE stage=%s status=%d\n", stage, static_cast<int>(observed));
       }
       return result;
@@ -389,7 +390,11 @@ namespace platf::dxgi {
 
       status = release_snapshot();
       if (status != platf::capture_e::ok) {
-        return remote_capture::desktop_guard_active() ? terminal("release", status, capture_e::capture_error) : status;
+        if (remote_capture::desktop_guard_active()) {
+          // A release loss is recoverable only on the still-authorized desktop, not across a switch.
+          return terminal(remote_capture::capture_context_valid() ? "release" : "context_release", status, capture_e::capture_error);
+        }
+        return status;
       }
     }
 
