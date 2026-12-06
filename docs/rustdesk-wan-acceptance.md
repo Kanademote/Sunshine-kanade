@@ -48,6 +48,12 @@ On the controller, verify that the session window belongs to the new RustDesk pa
 
 The same RustDesk CI package (91 files matched by SHA-256) was staged on both PCs. The interactive test server retained the cloud PC’s original ID. After login, the controller received the capture capability and primary display index 0; its ingest child listened on `127.0.0.1` ports 48995, 49000, and 49021. The cloud capture child then exited with code 1 and RustDesk reported `early eof`. Reconnection replaced the ingest PID, so the verified launcher could not open the previous PID. **No Moonlight playback or remote marker change was observed.** The original cloud service and SSH were verified running after the trial, with no remaining test processes or local listeners.
 
+### Follow-up: Sunshine `b7fc2d0` on the same cloud PC
+
+In the authenticated relay trial the capture child exited naturally with code 15 three times. This code means the capture worker ended; it does not identify a DXGI error or show that RustDesk asked it to stop. The original RustDesk service was restored afterward.
+
+A separate reader on the cloud PC then drained the same producer directly, discarding each payload. It received 37 complete H.264 access units, including 2 keyframes; the first complete unit arrived 4.036 s after probe startup and the final record's producer timestamp was 2593 ms. The pipe then closed with the same exit code 15, **before** the planned 20 s interval. The private relay transport and Moonlight were not in this data path. An ordinary RustDesk desktop connection was active to operate the test, so the result does not rule out contention from another capture application. These counts are not evidence of Moonlight playback.
+
 ### Two startup failures that can look like an empty stream
 
 - **Producer:** With the Windows x64 CI package, a pipe that closed before its first `RDM1` header was reproducible by changing only the child working directory from an ordinary drive path to its `\\?\` spelling. Changing only the executable path did not cause that result. A 16-byte header from a standalone capture distinguishes an early startup failure from a downstream playback problem; it does not prove that a frame reached the player.
