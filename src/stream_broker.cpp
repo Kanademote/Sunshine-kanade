@@ -466,6 +466,16 @@ namespace stream_broker {
 
     /** @brief Start the pinned executable restricted to the active WTS user's token and exactly one worker role. */
     handle_t spawn(const image_t &self, HANDLE console_token, bool system, const request_t &request, HANDLE pipe, HANDLE job, HANDLE begin, HANDLE ready, HANDLE needed, HANDLE pin_input) {
+      const auto failed = [system](const char *stage, DWORD code = ERROR_SUCCESS) -> handle_t {
+        if (system) {
+          if (code == ERROR_SUCCESS) {
+            BOOST_LOG(info) << marker << ": SYSTEM worker failed at " << stage;
+          } else {
+            BOOST_LOG(info) << marker << ": SYSTEM worker failed at " << stage << " (Win32 " << code << ')';
+          }
+        }
+        return {};
+      };
       auto null_handle = file_handle(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
       auto null_io = inherit(null_handle.get());
       auto parent = inherit(GetCurrentProcess(), PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE);
@@ -477,24 +487,24 @@ namespace stream_broker {
       auto data = request.role == operation::pair ? inherit(pin_input, FILE_GENERIC_READ) :
                                                     inherit(pipe, request.role == operation::capture ? FILE_WRITE_DATA | SYNCHRONIZE : FILE_GENERIC_READ);
       if (!null_io || !parent || !parent_identity || !start_handle || !ready_handle || !pin_handle || !data) {
-        return {};
+        return failed("duplicate inherited handles");
       }
       HANDLE allow[] {null_io.get(), parent.get(), start_handle.get(), ready_handle.get(), pin_handle.get(), data.get(), parent_identity.get()};
       SIZE_T bytes = 0;
       InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
       if (!bytes || bytes > 64 * 1024) {
-        return {};
+        return failed("size inherited handle list");
       }
       std::vector<std::max_align_t> buffer((bytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
       auto *attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
       if (!InitializeProcThreadAttributeList(attributes, 1, 0, &bytes)) {
-        return {};
+        return failed("initialize inherited handle list", GetLastError());
       }
       auto destroy_attributes = util::fail_guard([&] {
         DeleteProcThreadAttributeList(attributes);
       });
       if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, allow, sizeof(allow), nullptr, nullptr)) {
-        return {};
+        return failed("apply inherited handle list", GetLastError());
       }
       STARTUPINFOEXW startup {};
       startup.StartupInfo.cb = sizeof(startup);
@@ -516,7 +526,7 @@ namespace stream_broker {
       constexpr DWORD flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
       void *environment = nullptr;
       if (!CreateEnvironmentBlock(&environment, console_token, FALSE)) {
-        return {};
+        return failed("create console environment", GetLastError());
       }
       auto destroy_environment = util::fail_guard([&] {
         DestroyEnvironmentBlock(environment);
@@ -530,12 +540,14 @@ namespace stream_broker {
         return CreateProcessW(self.path.c_str(), command.data(), nullptr, nullptr, TRUE, flags, environment, cwd.c_str(), &startup.StartupInfo, &child);
       };
       if (!new_process()) {
-        return {};
+        return failed("CreateProcessAsUserW", GetLastError());
       }
       handle_t process {child.hProcess}, thread {child.hThread};
-      if (!AssignProcessToJobObject(job, process.get()) || ResumeThread(thread.get()) == DWORD(-1)) {
+      const bool assigned = AssignProcessToJobObject(job, process.get()) != 0;
+      if (!assigned || ResumeThread(thread.get()) == DWORD(-1)) {
+        const auto code = GetLastError();
         TerminateProcess(process.get(), 1);
-        return {};
+        return failed(assigned ? "resume worker" : "assign worker to job", code);
       }
       return process;
     }
@@ -701,6 +713,16 @@ namespace stream_broker {
         }
       }
       if (live() && connected(pipe)) {
+        if (system) {
+          DWORD code = 0;
+          if (WaitForSingleObject(child.get(), 0) == WAIT_OBJECT_0 && GetExitCodeProcess(child.get(), &code)) {
+            BOOST_LOG(info) << marker << ": SYSTEM worker exited before readiness (exit code " << code << ')';
+          } else if (!console_ready()) {
+            BOOST_LOG(info) << marker << ": SYSTEM worker lost console before readiness";
+          } else {
+            BOOST_LOG(info) << marker << ": SYSTEM worker readiness timed out";
+          }
+        }
         error("WORKER_FAILED");
       }
     }
@@ -758,18 +780,12 @@ namespace stream_broker {
       if (!own || !self || (!own->system && own->elevated)) {
         return {};
       }
-      if (own->system) {
-        const auto service = installed_image(L"SunshineService", L"");
-        if (!service || !protected_install(*self) || _wcsicmp(service->path.filename().c_str(), L"sunshinesvc.exe") || _wcsicmp(service->path.parent_path().filename().c_str(), L"tools") || _wcsicmp((service->path.parent_path().parent_path() / L"sunshine.exe").c_str(), self->path.c_str())) {
+      if (!own->system) {
+        auto binding = client_binding.empty() ? std::optional<image_t> {} : pin_image(fs::path {std::u8string {client_binding.begin(), client_binding.end()}});
+        auto installed = installed_image(L"RustDesk", L" --service");
+        if (!binding && !installed) {
           return {};
         }
-      }
-      auto binding = own->system || client_binding.empty() ? std::optional<image_t> {} : pin_image(fs::path {std::u8string {client_binding.begin(), client_binding.end()}});
-      auto installed = installed_image(L"RustDesk", L" --service");
-      if (!binding && !installed) {
-        return {};
-      }
-      if (!own->system) {
         const auto session = WTSGetActiveConsoleSessionId();
         HANDLE raw = nullptr;
         if (!in_console(GetCurrentProcess(), session) || !remote_capture::current_desktop_is_interactive_default() || !DuplicateTokenEx(own_token.get(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, nullptr, SecurityIdentification, TokenPrimary, &raw)) {
@@ -789,53 +805,80 @@ namespace stream_broker {
         });
       }
 
-      // The SCM child can start before a user logs in, and unlock does not restart it.
+      // The SCM child can precede logon or the other product's service registration.
       handle_t wake {CreateEventW(nullptr, TRUE, FALSE, nullptr)};
       if (!wake) {
         return {};
       }
-      return std::jthread([self = std::move(*self), installed = std::move(installed), wake = std::move(wake)](std::stop_token stop) mutable {
+      return std::jthread([self = std::move(*self), wake = std::move(wake)](std::stop_token stop) mutable {
         try {
           const std::stop_callback cancel {stop, [&] {
                                              SetEvent(wake.get());
                                            }};
+          std::optional<image_t> installed;
+          std::string_view last_stage;
           while (!stop.stop_requested()) {
             const auto session = WTSGetActiveConsoleSessionId();
-            if (in_console(GetCurrentProcess(), session) && remote_capture::current_desktop_is_interactive_default()) {
+            const auto prepare = [&]() -> std::string_view {
+              if (!in_console(GetCurrentProcess(), session)) {
+                return "active physical console session";
+              }
+              if (!remote_capture::current_desktop_is_interactive_default()) {
+                return "interactive console";
+              }
               HANDLE raw = nullptr;
-              if (WTSQueryUserToken(session, &raw)) {
-                handle_t token {raw};
-                auto console = identity(token.get());
-                if (!console || console->system || console->elevated || !console->logon_sid()) {
-                  return;
+              if (!WTSQueryUserToken(session, &raw)) {
+                return "console token";
+              }
+              handle_t token {raw};
+              auto console = identity(token.get());
+              if (!console || console->system || console->elevated || !console->logon_sid()) {
+                return "ordinary console identity";
+              }
+              if (!installed) {
+                const auto service = installed_image(L"SunshineService", L"");
+                if (!service || !protected_install(self) || _wcsicmp(service->path.filename().c_str(), L"sunshinesvc.exe") || _wcsicmp(service->path.parent_path().filename().c_str(), L"tools") || _wcsicmp((service->path.parent_path().parent_path() / L"sunshine.exe").c_str(), self.path.c_str())) {
+                  return "trusted Sunshine service image";
                 }
-                auto instances = make_instances(session, console->logon_sid());
-                if (!instances || !set_broker_verification(console->logon_sid(), true)) {
-                  return;
-                }
-                bool revoked = false;
-                {
-                  auto revoke = util::fail_guard([&] {
-                    revoked = set_broker_verification(console->logon_sid(), false);
-                  });
-                  serve_generation(*instances, session, *console, token.get(), true, self, {}, installed, stop, wake.get());
-                }
-                if (!revoked) {
-                  return;
-                }
-              } else {
-                const auto error = GetLastError();
-                if (error != ERROR_NO_TOKEN && error != ERROR_NO_SUCH_LOGON_SESSION && WTSGetActiveConsoleSessionId() == session) {
-                  return;
+                installed = installed_image(L"RustDesk", L" --service");
+                if (!installed) {
+                  return "trusted RustDesk service image";
                 }
               }
+              if (!current_logon(session, *console)) {
+                return "current console logon";
+              }
+              auto instances = make_instances(session, console->logon_sid());
+              if (!instances) {
+                return "local pipe creation";
+              }
+              if (!set_broker_verification(console->logon_sid(), true)) {
+                return "broker process ACL";
+              }
+              bool revoked = false;
+              {
+                auto revoke = util::fail_guard([&] {
+                  revoked = set_broker_verification(console->logon_sid(), false);
+                });
+                serve_generation(*instances, session, *console, token.get(), true, self, {}, installed, stop, wake.get());
+              }
+              return revoked ? std::string_view {} : "broker ACL revocation";
+            };
+            const auto stage = prepare();
+            if (stop.stop_requested()) {
+              break;
             }
-            if (WaitForSingleObject(wake.get(), 1000) != WAIT_TIMEOUT) {
+            if (!stage.empty() && stage != last_stage) {
+              BOOST_LOG(info) << marker << ": SYSTEM broker unavailable at " << stage;
+            }
+            last_stage = stage;
+            // Do not open a fresh generation if the previous logon's access could not be removed.
+            if (stage == "broker ACL revocation" || WaitForSingleObject(wake.get(), 1000) != WAIT_TIMEOUT) {
               return;
             }
           }
         } catch (...) {
-          // Fail closed on a broker initialization error without stopping resident Sunshine.
+          BOOST_LOG(info) << marker << ": SYSTEM broker initialization aborted";
         }
       });
     } catch (const std::exception &) {
