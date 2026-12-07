@@ -27,9 +27,11 @@
   // clang-format on
 
   // local includes
+  #include "globals.h"
   #include "logging.h"
   #include "remote_capture.h"
   #include "stream_broker.h"
+  #include "thread_safe.h"
   #include "utility.h"
 
 namespace stream_broker {
@@ -49,6 +51,7 @@ namespace stream_broker {
     constexpr char marker[] = "KANADE_SUNSHINE_STREAM_IPC_V1";
     HANDLE worker_parent = nullptr, worker_open = nullptr, worker_initialized = nullptr, worker_pin = nullptr;
     operation worker_role = operation::status;
+    safe::queue_t<input_record_t> worker_input {128, safe::queue_t<input_record_t>::overflow_policy_e::reject};
 
     /** @brief Convert INVALID_HANDLE_VALUE to the RAII representation of failure. */
     handle_t file_handle(HANDLE handle) {
@@ -484,8 +487,10 @@ namespace stream_broker {
       auto start_handle = inherit(begin, SYNCHRONIZE);
       auto ready_handle = inherit(ready, SYNCHRONIZE | EVENT_MODIFY_STATE);
       auto pin_handle = inherit(needed, SYNCHRONIZE | EVENT_MODIFY_STATE);
-      auto data = request.role == operation::pair ? inherit(pin_input, FILE_GENERIC_READ) :
-                                                    inherit(pipe, request.role == operation::capture ? FILE_WRITE_DATA | SYNCHRONIZE : FILE_GENERIC_READ);
+      const DWORD pipe_access = request.role == operation::capture      ? FILE_WRITE_DATA | SYNCHRONIZE :
+                                request.role == operation::ingest_input ? FILE_GENERIC_READ | FILE_WRITE_DATA :
+                                                                          FILE_GENERIC_READ;
+      auto data = request.role == operation::pair ? inherit(pin_input, FILE_GENERIC_READ) : inherit(pipe, pipe_access);
       if (!null_io || !parent || !parent_identity || !start_handle || !ready_handle || !pin_handle || !data) {
         return failed("duplicate inherited handles");
       }
@@ -516,10 +521,11 @@ namespace stream_broker {
       startup.StartupInfo.hStdError = null_io.get();
       startup.lpAttributeList = attributes;
 
-      std::wstring command = L"\"" + self.path.native() + L"\" --rustdesk-stream-worker " +
-                             std::wstring(request.role == operation::capture ? L"capture" : request.role == operation::ingest ? L"ingest" :
-                                                                                                                                L"pair") +
-                             L" " + std::to_wstring(request.display);
+      const auto *role_arg = request.role == operation::capture      ? L"capture" :
+                             request.role == operation::ingest_input ? L"ingest-input" :
+                             request.role == operation::ingest       ? L"ingest" :
+                                                                       L"pair";
+      std::wstring command = L"\"" + self.path.native() + L"\" --rustdesk-stream-worker " + role_arg + L" " + std::to_wstring(request.display);
       for (auto handle : {parent.get(), start_handle.get(), ready_handle.get(), pin_handle.get(), parent_identity.get()}) {
         command += L" " + std::to_wstring(reinterpret_cast<std::uintptr_t>(handle));
       }
@@ -904,6 +910,8 @@ namespace stream_broker {
       display = "\\\\.\\DISPLAY" + std::to_string(request->display);
     } else if (arg == "0" && command == "ingest") {
       role = operation::ingest;
+    } else if (arg == "0" && command == "ingest-input") {
+      role = operation::ingest_input;
     } else if (arg == "0" && command == "pair") {
       role = operation::pair;
     } else {
@@ -969,7 +977,65 @@ namespace stream_broker {
   }
 
   bool uses_broker_media() {
-    return worker_role == operation::capture || worker_role == operation::ingest;
+    return worker_role == operation::capture || is_ingest(worker_role);
+  }
+
+  bool uses_broker_input() {
+    return worker_role == operation::ingest_input;
+  }
+
+  bool queue_input(input_record_t record) {
+    return uses_broker_input() && worker_input.raise(std::move(record));
+  }
+
+  std::jthread start_input_writer() {
+    const HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
+    if (!uses_broker_input() || !pipe || pipe == INVALID_HANDLE_VALUE || GetFileType(pipe) != FILE_TYPE_PIPE) {
+      return {};
+    }
+    return std::jthread {[pipe](std::stop_token stop) {
+      const auto shutdown = mail::man->event<bool>(mail::shutdown);
+      const auto finish = util::fail_guard([&] {
+        worker_input.stop();
+        shutdown->raise(true);
+      });
+      const HANDLE signals[] {worker_parent, worker_open};
+      DWORD gate = WAIT_TIMEOUT;
+      while (!stop.stop_requested() && !shutdown->view(0ms) && gate == WAIT_TIMEOUT) {
+        gate = WaitForMultipleObjects(2, signals, FALSE, 25);
+      }
+      if (gate != WAIT_OBJECT_0 + 1) {
+        return;
+      }
+      const auto live = [] {
+        return WaitForSingleObject(worker_parent, 0) == WAIT_TIMEOUT && remote_capture::current_desktop_is_interactive_default();
+      };
+      const auto running = [&] {
+        return !stop.stop_requested() && !shutdown->view(0ms) && live();
+      };
+      const auto write = [&](input_record_t &record, const auto &can_write, auto timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::size_t offset = 0;
+        while (offset < record.size()) {
+          const auto remaining = static_cast<DWORD>(record.size() - offset);
+          DWORD count = 0;
+          if (!can_write() || !pipe_io(pipe, record.data() + offset, remaining, count, true, can_write, deadline) || count == 0 || count > remaining) {
+            return false;
+          }
+          offset += count;
+        }
+        return true;
+      };
+      while (running()) {
+        if (auto record = worker_input.pop(25ms); record && running() && !write(*record, running, 250ms)) {
+          // A partial or cancelled record cannot be followed safely by another one. Closing
+          // the lease is the required release signal when RESET cannot be delivered.
+          return;
+        }
+      }
+      auto reset = encode_input(input_kind::reset);
+      write(reset, live, 100ms);
+    }};
   }
 
   bool media_io(void *pipe, void *bytes, std::uint32_t count, std::uint32_t &transferred, bool write) {

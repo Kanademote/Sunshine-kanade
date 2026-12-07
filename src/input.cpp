@@ -35,6 +35,7 @@ extern "C" {
 #include "logging.h"
 #include "platform/common.h"
 #include "platform/virtualhid_input.h"
+#include "stream_broker.h"
 #include "thread_pool.h"
 #include "utility.h"
 
@@ -2642,3 +2643,66 @@ namespace input {
   }  // namespace testing
 #endif
 }  // namespace input
+
+namespace stream_broker {
+  std::optional<input_record_t> translate_input(std::span<const std::uint8_t> packet) {
+    if (packet.size() < sizeof(NV_INPUT_HEADER)) {
+      return std::nullopt;
+    }
+    NV_INPUT_HEADER header {};
+    std::memcpy(&header, packet.data(), sizeof(header));
+    if (util::endian::big(header.size) != packet.size() - sizeof(header.size) || !input::is_valid_packet(packet)) {
+      return std::nullopt;
+    }
+    const auto read = [&]<class T>() {
+      T value {};
+      std::memcpy(&value, packet.data(), sizeof(T));
+      return value;
+    };
+    const auto magic = util::endian::little(header.magic);
+    switch (magic) {
+      case KEY_DOWN_EVENT_MAGIC:
+      case KEY_UP_EVENT_MAGIC:
+        {
+          const auto key = read.operator()<NV_KEYBOARD_PACKET>();
+          const auto code = static_cast<std::uint16_t>(util::endian::little(key.keyCode)) & 0x7fff;
+          if (code < 1 || code > 254) {
+            return std::nullopt;
+          }
+          return encode_input(input_kind::key, magic == KEY_DOWN_EVENT_MAGIC, static_cast<std::uint16_t>(code));
+        }
+      case MOUSE_MOVE_REL_MAGIC_GEN5:
+        {
+          const auto motion = read.operator()<NV_REL_MOUSE_MOVE_PACKET>();
+          return encode_input(input_kind::relative_move, false, 0, util::endian::big(motion.deltaX), util::endian::big(motion.deltaY));
+        }
+      case MOUSE_MOVE_ABS_MAGIC:
+        {
+          const auto motion = read.operator()<NV_ABS_MOUSE_MOVE_PACKET>();
+          const int width = util::endian::big(motion.width), height = util::endian::big(motion.height);
+          if (width <= 0 || height <= 0) {
+            return std::nullopt;
+          }
+          const auto scale = [](int position, int max_position) {
+            return (std::clamp(position, 0, max_position) * 65535 + max_position / 2) / max_position;
+          };
+          return encode_input(input_kind::absolute_move, false, 0, scale(util::endian::big(motion.x), width), scale(util::endian::big(motion.y), height));
+        }
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
+      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
+        {
+          const auto button = read.operator()<NV_MOUSE_BUTTON_PACKET>().button;
+          if (button < BUTTON_LEFT || button > BUTTON_X2) {
+            return std::nullopt;
+          }
+          return encode_input(input_kind::button, magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5, button);
+        }
+      case SCROLL_MAGIC_GEN5:
+        return encode_input(input_kind::vertical_scroll, false, 0, util::endian::big(read.operator()<NV_SCROLL_PACKET>().scrollAmt1));
+      case SS_HSCROLL_MAGIC:
+        return encode_input(input_kind::horizontal_scroll, false, 0, util::endian::big(read.operator()<SS_HSCROLL_PACKET>().scrollAmount));
+      default:
+        return std::nullopt;
+    }
+  }
+}  // namespace stream_broker

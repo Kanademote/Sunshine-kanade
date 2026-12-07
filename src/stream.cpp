@@ -32,6 +32,7 @@
 #include "platform/common.h"
 #include "process.h"
 #include "stream.h"
+#include "stream_broker.h"
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
@@ -1364,6 +1365,20 @@ namespace stream {
 
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+        if (stream_broker::uses_broker_input()) {
+          control_header_v2 control {};
+          std::memcpy(&control, plaintext.data(), sizeof(control));
+          if (session->state.load(std::memory_order_acquire) == session::state_e::RUNNING &&
+              (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) && util::endian::little(control.payloadLength) == next_payload.size()) {
+            if (auto record = stream_broker::translate_input(std::span {plaintext}.subspan(sizeof(control))); record && !stream_broker::queue_input(*record)) {
+              // Do not drop individual events: a lost key-up could leave a key held remotely.
+              session::stop(*session);
+            }
+          }
+          return;
+        }
+#endif
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
         handle_control_input(*session, std::move(plaintext));
       } else {

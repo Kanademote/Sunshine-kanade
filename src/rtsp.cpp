@@ -34,6 +34,7 @@ extern "C" {
 #include "nvhttp.h"
 #include "rtsp.h"
 #include "stream.h"
+#include "stream_broker.h"
 #include "sync.h"
 #include "video.h"
 
@@ -1384,6 +1385,12 @@ namespace rtsp_stream {
         respond(sock, session, &option, 403, "Loopback requires session ID and encrypted control", req->sequenceNumber, {});
         return;
       }
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+      if (stream_broker::uses_broker_input() && !(config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
+        respond(sock, session, &option, 403, "Interactive ingest requires modern encrypted control", req->sequenceNumber, {});
+        return;
+      }
+#endif
       // Reserve enough room for the FEC minimum even at the largest supported data-shard count.
       if (config::loopback_gamestream_ingest && config.minRequiredFecPackets > 8) {
         respond(sock, session, &option, 400, "Unsupported ingest FEC minimum", req->sequenceNumber, {});

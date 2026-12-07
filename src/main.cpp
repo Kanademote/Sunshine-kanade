@@ -303,6 +303,14 @@ static int run_loopback_gamestream(int argc, char *argv[], bool ingest, std::opt
       return 2;
     }
   }
+  std::jthread input_writer;
+  if (stream_broker::uses_broker_input()) {
+    input_writer = stream_broker::start_input_writer();
+    if (!input_writer.joinable()) {
+      shutdown->raise(true);
+      return 2;
+    }
+  }
   task_pool.start(1);
 
   std::promise<bool> rtsp_bound;
@@ -347,6 +355,10 @@ static int run_loopback_gamestream(int argc, char *argv[], bool ingest, std::opt
   if (ingest_reader.joinable()) {
     ingest_reader.request_stop();
     ingest_reader.join();
+  }
+  if (input_writer.joinable()) {
+    input_writer.request_stop();
+    input_writer.join();
   }
   task_pool.stop();
   task_pool.join();
@@ -460,7 +472,7 @@ int main(int argc, char *argv[]) {
       char *capture_argv[] {argv[0], command, width, height, fps, bitrate};
       return remote_capture::run(6, capture_argv, display);
     }
-    return run_loopback_gamestream(argc, argv, role == stream_broker::operation::ingest, std::move(profile), role == stream_broker::operation::pair);
+    return run_loopback_gamestream(argc, argv, stream_broker::is_ingest(role), std::move(profile), role == stream_broker::operation::pair);
   }
   if (loopback) {
     return run_loopback_gamestream(argc, argv, ingest);
